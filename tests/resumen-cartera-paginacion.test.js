@@ -81,6 +81,12 @@ function fixtureGrande(){
 async function invocar(sb, { secreto = 'zzz-secreto', destinatarios } = {}){
   const peticiones = [];
   let manejador = null;
+  // Doble de public.resumen_cartera_cron_valido (la cabecera del cron se comprueba en la base):
+  // el secreto «de Vault» de estas pruebas es zzz-secreto. La autorización se prueba aparte, en
+  // resumen-cartera-autorizacion.test.js.
+  if(!sb.rpc) sb.rpc = async (nombre, args) => nombre === 'resumen_cartera_cron_valido'
+    ? { data: args && args.p_candidato === 'zzz-secreto' ? 'ok' : 'no_coincide', error: null }
+    : { data: null, error: { code: 'PGRST202', message: 'función no simulada' } };
   const ctx = {
     console: { ...console, error(){} },
     Response, URL,

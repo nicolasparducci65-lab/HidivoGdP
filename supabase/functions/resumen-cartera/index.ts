@@ -6,13 +6,15 @@
 // persistente (tabla notificaciones, tipo 'resumen_cartera') + Web Push
 // (reutilizando la función enviar-push existente).
 //
-// Invocación: cron (pg_cron + pg_net) con header x-cron-secret == CRON_SECRET,
-// o manualmente por un usuario admin autenticado (Bearer JWT).
+// Invocación: cron (pg_cron + pg_net) con la cabecera x-cron-secret, que se comprueba dentro de
+// la base contra el secreto de Vault «resumen_cartera_cron_secret» (función SQL
+// public.resumen_cartera_cron_valido, migración 20261202); o manualmente por un usuario admin
+// autenticado (Bearer JWT).
 //
-// Requiere: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY,
-//           ANTHROPIC_API_KEY, CRON_SECRET
+// Requiere: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY, ANTHROPIC_API_KEY
 // Opcional: RESUMEN_CARTERA_DESTINATARIOS = 'equipo' para enviarlo también a los
 //           fiscalizadores; sin él (o con otro valor) solo lo reciben los admins.
+// CRON_SECRET ya no autoriza nada: solo se lee para el diagnóstico temporal de la respuesta.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -60,6 +62,25 @@ function fechaLegibleEcuador(): string {
   }).format(new Date());
 }
 
+// Estados que puede devolver public.resumen_cartera_cron_valido (cualquier otra cosa es error_rpc).
+const ESTADOS_CRON = ['ok', 'no_coincide', 'sin_cabecera', 'sin_secreto', 'sin_vault'];
+
+// TEMPORAL (2-dic-2026): cómo está el secreto CRON_SECRET del entorno frente a la cabecera del
+// cron ya validada contra Vault, SIN su valor. Sirve para saber por qué la comparación directa
+// respondía 401; la autorización ya no lo usa. Se quita cuando se sepa, y entonces se borra
+// CRON_SECRET del panel.
+function diagnosticoCronSecret(cabeceraValida: string): Record<string, unknown> {
+  const entorno = Deno.env.get('CRON_SECRET');
+  if (entorno === undefined) return { estado: 'ausente' };
+  if (entorno === '') return { estado: 'vacio' };
+  if (!cabeceraValida) return { estado: 'sin_cabecera_para_comparar', largo: entorno.length };
+  if (entorno === cabeceraValida) return { estado: 'igual', largo: entorno.length };
+  return {
+    estado: 'distinto', largo: entorno.length, largo_cabecera: cabeceraValida.length,
+    igual_sin_espacios: entorno.trim() === cabeceraValida.trim()
+  };
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -74,10 +95,23 @@ Deno.serve(async (req) => {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     );
 
-    // ── Autorización: cron (x-cron-secret) o admin autenticado (prueba manual) ──
-    const cronSecret = Deno.env.get('CRON_SECRET') || '';
+    // ── Autorización: cron (x-cron-secret comprobado contra Vault) o admin autenticado ──
+    // La cabecera se valida DENTRO de la base, con public.resumen_cartera_cron_valido (solo para
+    // service_role), contra el mismo secreto de Vault del que la lee el job: el valor vive en un
+    // solo sitio. La función SQL devuelve un estado, nunca el secreto; sin cabecera ni se llama.
     const headerSecret = req.headers.get('x-cron-secret') || '';
-    let autorizado = !!cronSecret && headerSecret === cronSecret;
+    let motivo = 'sin_cabecera';
+    if (headerSecret) {
+      motivo = 'error_rpc';
+      try {
+        const { data: estado, error: errCron } = await sb.rpc('resumen_cartera_cron_valido', { p_candidato: headerSecret });
+        if (errCron) console.error('resumen-cartera: no se pudo validar x-cron-secret (código ' + (errCron.code || 'sin código') + ')');
+        else if (typeof estado === 'string' && ESTADOS_CRON.includes(estado)) motivo = estado;
+      } catch (_e) {
+        console.error('resumen-cartera: no se pudo validar x-cron-secret (la base no respondió)');
+      }
+    }
+    let autorizado = motivo === 'ok';
 
     if (!autorizado) {
       const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
@@ -89,7 +123,9 @@ Deno.serve(async (req) => {
         }
       }
     }
-    if (!autorizado) return json({ error: 'No autorizado' }, 401);
+    // El motivo dice por qué no pasó la cabecera del cron; no lleva ningún valor.
+    if (!autorizado) return json({ error: 'No autorizado', motivo }, 401);
+    const diagnosticoCron = diagnosticoCronSecret(motivo === 'ok' ? headerSecret : '');
 
     // ── Proyectos activos (excluye liquidados; incluye estado_cierre null) ──
     const { data: proyectos, error: errProy } = await sb.from('proyectos')
@@ -97,7 +133,7 @@ Deno.serve(async (req) => {
       .or('estado_cierre.is.null,estado_cierre.neq.liquidado');
     if (errProy) return json({ error: 'Proyectos: ' + errProy.message }, 500);
     const activos = proyectos || [];
-    if (!activos.length) return json({ ok: true, mensaje: 'Sin proyectos activos' });
+    if (!activos.length) return json({ ok: true, mensaje: 'Sin proyectos activos', diagnostico_cron_secret: diagnosticoCron });
     const ids = activos.map(p => p.id);
 
     // ── Destinatarios: admins (cartera completa) y fiscalizadores (sus proyectos) ──
@@ -123,7 +159,7 @@ Deno.serve(async (req) => {
     // Sin proyectos activos → no se envía nada
     for (const [uid, set] of proyectosPorUsuario) if (!set.size) proyectosPorUsuario.delete(uid);
     const destinatarios = soloAdmins ? 'admins' : 'equipo';
-    if (!proyectosPorUsuario.size) return json({ ok: true, mensaje: 'Sin destinatarios', destinatarios });
+    if (!proyectosPorUsuario.size) return json({ ok: true, mensaje: 'Sin destinatarios', destinatarios, diagnostico_cron_secret: diagnosticoCron });
 
     // ── Indicadores por proyecto (mismos criterios que cargarCartera del frontend) ──
     const hoyStr = hoyEcuador();
@@ -297,7 +333,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    return json({ ok: true, proyectos: activos.length, grupos: grupos.size, entregados, destinatarios, errores });
+    return json({ ok: true, proyectos: activos.length, grupos: grupos.size, entregados, destinatarios, errores, diagnostico_cron_secret: diagnosticoCron });
 
   } catch (err) {
     console.error('resumen-cartera:', err);
