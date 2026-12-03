@@ -282,6 +282,7 @@
       <div class="menu-usuario" id="menuUsuario" style="display:none">
         <button type="button" onclick="abrirCambiarClave()">🔑 Cambiar mi contraseña</button>
         <button type="button" onclick="cerrarMenuUsuario();logout()">↩ Cerrar sesión</button>
+        <div id="versionApp" style="padding:6px 10px 4px;font-size:11px;color:rgba(255,255,255,.4)"></div>
       </div>
       <div class="user-pill" id="userPill" onclick="toggleMenuUsuario(event)" title="Opciones de tu cuenta">
         <div class="user-avatar" id="sidebarAvatar">N</div>
@@ -2858,6 +2859,21 @@ function toggleMenuUsuario(ev){
   if(ev) ev.stopPropagation();
   const menu = document.getElementById('menuUsuario');
   menu.style.display = menu.style.display==='none' ? 'block' : 'none';
+  if(menu.style.display !== 'none') mostrarVersionApp();
+}
+// Versión que tiene cargada ESTE dispositivo: la del service worker (el número de su caché,
+// hidivo-vNN). Se lee cada vez que se abre el menú de la cuenta, para poder comprobar en un
+// teléfono que ya tomó una publicación. Sin caché (o sin acceso a ella) no se muestra nada.
+async function mostrarVersionApp(){
+  const el = document.getElementById('versionApp');
+  if(!el) return;
+  let texto = '';
+  try{
+    const nombres = (typeof caches !== 'undefined') ? await caches.keys() : [];
+    const versiones = nombres.map(n => /^hidivo-v(\d+)$/.exec(n)).filter(Boolean).map(m => Number(m[1]));
+    if(versiones.length) texto = 'Versión v' + Math.max(...versiones);
+  }catch(e){ /* sin acceso a la caché */ }
+  el.textContent = texto;
 }
 function cerrarMenuUsuario(){
   const menu = document.getElementById('menuUsuario');
