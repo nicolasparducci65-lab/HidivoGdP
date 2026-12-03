@@ -1,7 +1,11 @@
 -- ============================================================================
--- SIN APLICAR. resumen-cartera: la cabecera x-cron-secret del cron se comprueba
--- contra Vault dentro de la base, y la Edge Function deja de depender del
--- secreto CRON_SECRET de las Edge Functions.
+-- APLICADA en producción el 2-dic-2026 (21:05 de Ecuador), antes de desplegar
+-- la función resumen-cartera versión 11 (commit 869f1a9), que es la que la
+-- llama. Desde entonces el cron entrega: la llamada de prueba de esa noche y
+-- la corrida sola del 3-dic (07:00) respondieron 200, sin errores.
+-- resumen-cartera: la cabecera x-cron-secret del cron se comprueba contra Vault
+-- dentro de la base, y la Edge Function deja de depender del secreto
+-- CRON_SECRET de las Edge Functions.
 -- Solo crea la función public.resumen_cartera_cron_valido(text). No toca Vault,
 -- ni el job «resumen-cartera-diario», ni ninguna tabla. La aplica el rol dueño
 -- de la base (postgres): en el SQL Editor, o con «supabase db query --linked -f».
@@ -18,6 +22,10 @@
 --   llamadas a mano el 2-dic). El secreto vivía en dos sitios y había que
 --   copiarlo a mano de uno a otro. Con esto vive en uno solo: Vault,
 --   «resumen_cartera_cron_secret», que es de donde ya lo lee el job.
+--   Causa, confirmada esa misma noche con la función nueva: el CRON_SECRET del
+--   panel se había pegado con un salto de línea al final (65 caracteres frente
+--   a los 64 de Vault) y la función comparaba con ===. Ese secreto ya no hace
+--   falta y se borró del panel.
 --
 -- Qué hace la función: recibe el valor de la cabecera y devuelve SOLO un estado
 --     'ok'            coincide con el secreto de Vault
@@ -56,6 +64,9 @@
 --   drop function if exists public.resumen_cartera_cron_valido(text);
 -- Si se borra con la función nueva todavía desplegada, el cron recibe 401 con
 -- motivo «error_rpc» y «Generar ahora» sigue funcionando.
+-- Ojo: la función de 0c76d3b compara la cabecera con CRON_SECRET, que ya no
+-- existe en el panel. Con ella el cron vuelve a recibir 401 mientras no se cree
+-- otra vez ese secreto con el valor de Vault, sin salto de línea al final.
 -- ============================================================================
 
 begin;

@@ -92,7 +92,7 @@ async function invocar(sb, { secreto = 'zzz-secreto', destinatarios } = {}){
     Response, URL,
     __sb: sb,
     Deno: {
-      env: { get: k => ({ ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: 'zzz-servicio', SUPABASE_ANON_KEY: 'zzz-anon', CRON_SECRET: 'zzz-secreto', RESUMEN_CARTERA_DESTINATARIOS: destinatarios })[k] },
+      env: { get: k => ({ ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: 'zzz-servicio', SUPABASE_ANON_KEY: 'zzz-anon', RESUMEN_CARTERA_DESTINATARIOS: destinatarios })[k] },
       serve: h => { manejador = h; }
     },
     fetch: async (url, opciones) => {

@@ -7,7 +7,8 @@
 //   2) «Generar ahora» (un admin con su sesión, sin cabecera) sigue funcionando igual, también
 //      ejecutando la generarResumenCarteraManual REAL de index.html contra la función;
 //   3) el 401 dice el motivo y nada más;
-//   4) el diagnóstico temporal de CRON_SECRET da estado y largos, nunca el valor;
+//   4) la función ya ni pregunta por CRON_SECRET y sus respuestas no traen el diagnóstico temporal
+//      que tuvo el 2-dic-2026 para averiguar por qué fallaba la comparación directa;
 //   5) ni la cabecera ni el secreto salen en ninguna respuesta ni en la consola.
 // Datos sintéticos (ZZZ). La función SQL de verdad se prueba en
 // resumen-cartera-cron-valido-migracion.test.js.
@@ -49,9 +50,9 @@ const TEXTOS = [], CONSOLA = [];
 
 // Monta la función. `env`: secretos del entorno además de los fijos (CRON_SECRET no está salvo que
 // se pase). `rpc`: doble de sb.rpc; por defecto, la función SQL dice 'ok' solo para SECRETO.
-// `rpc: null` deja el cliente SIN rpc.
+// `rpc: null` deja el cliente SIN rpc. `envLeidas` anota qué secretos del entorno pide la función.
 function montar({ env = {}, rpc, fx = fixture() } = {}){
-  const rpcLlamadas = [], authLlamadas = [], peticiones = [], consola = [];
+  const rpcLlamadas = [], authLlamadas = [], peticiones = [], consola = [], envLeidas = [];
   const sb = crearSb(fx, { auth: { getUser: async token => {
     authLlamadas.push(token);
     return TOKENS[token] ? { data: { user: { id: TOKENS[token] } }, error: null } : { data: { user: null }, error: { message: 'invalid JWT' } };
@@ -68,7 +69,7 @@ function montar({ env = {}, rpc, fx = fixture() } = {}){
     console: { log: anotar, info: anotar, warn: anotar, error: anotar, debug: anotar },
     Response, URL,
     __sb: sb,
-    Deno: { env: { get: k => secretos[k] }, serve: h => { manejador = h; } },
+    Deno: { env: { get: k => { envLeidas.push(k); return secretos[k]; } }, serve: h => { manejador = h; } },
     fetch: async (url, opciones) => {
       peticiones.push({ url: String(url), cuerpo: opciones && opciones.body ? JSON.parse(opciones.body) : null });
       if(String(url).includes('api.anthropic.com')) return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: 'ZZZ resumen de prueba' }] }), text: async () => '' };
@@ -87,7 +88,7 @@ function montar({ env = {}, rpc, fx = fixture() } = {}){
     TEXTOS.push(texto);
     return { status: resp.status, texto, cuerpo: JSON.parse(texto) };
   };
-  return { invocar, responder, sb, fx, rpcLlamadas, authLlamadas, peticiones, consola };
+  return { invocar, responder, sb, fx, rpcLlamadas, authLlamadas, peticiones, consola, envLeidas };
 }
 // Cabeceras de la llamada del job: clave pública en Authorization y el secreto leído de Vault.
 const delCron = (secreto = SECRETO) => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + CLAVE_PUBLICA, 'x-cron-secret': secreto });
@@ -199,36 +200,31 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     }
   });
 
-  await prueba('diagnóstico temporal de CRON_SECRET: estado y largos en la respuesta, nunca el valor', async () => {
-    const L = SECRETO.length;
-    const casos = [
-      [{},                              { estado: 'ausente' }],
-      [{ CRON_SECRET: '' },             { estado: 'vacio' }],
-      [{ CRON_SECRET: SECRETO },        { estado: 'igual', largo: L }],
-      [{ CRON_SECRET: VIEJO },          { estado: 'distinto', largo: VIEJO.length, largo_cabecera: L, igual_sin_espacios: false }],
-      [{ CRON_SECRET: SECRETO + '\n' }, { estado: 'distinto', largo: L + 1, largo_cabecera: L, igual_sin_espacios: true }],
-      [{ CRON_SECRET: ' ' + SECRETO },  { estado: 'distinto', largo: L + 1, largo_cabecera: L, igual_sin_espacios: true }]
-    ];
-    for(const [env, esperado] of casos){
-      const r = await montar({ env }).invocar(delCron());
-      igual(r.status, 200, JSON.stringify(esperado) + ': estado HTTP');
-      igual(r.cuerpo.diagnostico_cron_secret, esperado, 'diagnóstico por el cron');
-      assert(!r.texto.includes(SECRETO) && !r.texto.includes(VIEJO), 'la respuesta no lleva ningún valor');
+  await prueba('sin el diagnóstico temporal: la función ni pregunta por CRON_SECRET y sus respuestas no llevan nada de él', async () => {
+    const ENTREGADO = { ok: true, proyectos: 1, grupos: 1, entregados: 1, destinatarios: 'admins', errores: [] };
+    // Esté como esté CRON_SECRET en el entorno (o no esté), el cuerpo es el mismo y nadie lo lee
+    for(const env of [{}, { CRON_SECRET: '' }, { CRON_SECRET: SECRETO }, { CRON_SECRET: VIEJO }, { CRON_SECRET: SECRETO + '\n' }, { CRON_SECRET: ' ' + SECRETO }]){
+      const que = (env.CRON_SECRET === undefined ? 'entorno sin CRON_SECRET' : 'CRON_SECRET de ' + env.CRON_SECRET.length + ' caracteres') + ': ';
+      const f = montar({ env });
+      const r = await f.invocar(delCron());
+      igual(r.status, 200, que + 'estado HTTP');
+      igual(r.cuerpo, ENTREGADO, que + 'cuerpo por el cron');
+      assert(f.envLeidas.includes('ANTHROPIC_API_KEY') && f.envLeidas.includes('RESUMEN_CARTERA_DESTINATARIOS'), que + 'el doble anota lo que la función pide al entorno: ' + f.envLeidas.join(', '));
+      assert(!f.envLeidas.includes('CRON_SECRET'), que + 'la función pidió CRON_SECRET al entorno');
     }
-    // Por «Generar ahora» no hay cabecera con la que comparar: solo si existe y cuánto mide
-    igual((await montar({ env: { CRON_SECRET: VIEJO } }).invocar(deLaApp('tok-admin'))).cuerpo.diagnostico_cron_secret, { estado: 'sin_cabecera_para_comparar', largo: VIEJO.length }, 'diagnóstico por la app');
-    igual((await montar().invocar(deLaApp('tok-admin'))).cuerpo.diagnostico_cron_secret, { estado: 'ausente' }, 'diagnóstico por la app, sin secreto');
-    // Nunca se compara con una cabecera que la función SQL no dio por buena
-    const mala = await montar({ env: { CRON_SECRET: VIEJO } }).invocar({ ...deLaApp('tok-admin'), 'x-cron-secret': VIEJO });
-    igual(mala.cuerpo.diagnostico_cron_secret, { estado: 'sin_cabecera_para_comparar', largo: VIEJO.length }, 'cabecera no validada: no se compara');
+    // Por «Generar ahora», lo mismo
+    const app = montar({ env: { CRON_SECRET: VIEJO } });
+    igual((await app.invocar(deLaApp('tok-admin'))).cuerpo, ENTREGADO, 'cuerpo por la app');
+    assert(!app.envLeidas.includes('CRON_SECRET'), 'por la app tampoco se pide CRON_SECRET');
     // También en las respuestas que terminan antes
     const sinProy = await montar({ env: { CRON_SECRET: SECRETO }, fx: fixture({ proyectos: false }) }).invocar(delCron());
-    igual(sinProy.cuerpo, { ok: true, mensaje: 'Sin proyectos activos', diagnostico_cron_secret: { estado: 'igual', largo: L } }, 'sin proyectos');
+    igual(sinProy.cuerpo, { ok: true, mensaje: 'Sin proyectos activos' }, 'sin proyectos');
     const sinDest = await montar({ env: { CRON_SECRET: SECRETO }, fx: fixture({ admin: false }) }).invocar(delCron());
-    igual(sinDest.cuerpo, { ok: true, mensaje: 'Sin destinatarios', destinatarios: 'admins', diagnostico_cron_secret: { estado: 'igual', largo: L } }, 'sin destinatarios');
-    // Quien no entra no recibe diagnóstico
-    const fuera = await montar({ env: { CRON_SECRET: VIEJO } }).invocar(delCron(VIEJO));
-    igual(Object.keys(fuera.cuerpo).sort(), ['error', 'motivo'], 'el 401 solo lleva error y motivo');
+    igual(sinDest.cuerpo, { ok: true, mensaje: 'Sin destinatarios', destinatarios: 'admins' }, 'sin destinatarios');
+    // Y en el rechazo: solo error y motivo, sin haber mirado el entorno
+    const fuera = montar({ env: { CRON_SECRET: VIEJO } });
+    igual((await fuera.invocar(delCron(VIEJO))).cuerpo, { error: 'No autorizado', motivo: 'no_coincide' }, 'el 401 solo lleva error y motivo');
+    assert(!fuera.envLeidas.includes('CRON_SECRET'), 'en el rechazo tampoco se pide CRON_SECRET');
   });
 
   await prueba('app + función: la generarResumenCarteraManual REAL de index.html genera el resumen con la sesión del admin', async () => {
@@ -262,12 +258,11 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     igual(c.enviadas.length, 0, 'sin sesión no se llama'); igual(c.toasts[0].tipo, 'error', 'aviso de sesión expirada');
   });
 
-  await prueba('fuente: la autorización no lee CRON_SECRET; nombre, parámetro y estados son los de la migración', () => {
+  await prueba('fuente: el código no nombra CRON_SECRET ni el diagnóstico; nombre, parámetro y estados son los de la migración', () => {
     const codigo = fuente.split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
-    igual(codigo.split("Deno.env.get('CRON_SECRET')").length - 1, 1, 'una sola lectura de CRON_SECRET');
-    const diag = codigo.slice(codigo.indexOf('function diagnosticoCronSecret('), codigo.indexOf('\n}', codigo.indexOf('function diagnosticoCronSecret(')) + 2);
-    assert(diag.includes("Deno.env.get('CRON_SECRET')"), 'y está dentro del diagnóstico');
-    assert(!/cronSecret/.test(codigo), 'sin la comparación antigua (cronSecret)');
+    assert(!/CRON_SECRET/.test(codigo), 'el código ya no nombra CRON_SECRET (solo los comentarios)');
+    assert(!/diagn[oó]stico/i.test(codigo), 'sin el diagnóstico temporal');
+    assert(!/cronSecret/i.test(codigo), 'sin la comparación antigua (cronSecret) ni la función del diagnóstico');
     assert(codigo.includes("await sb.rpc('resumen_cartera_cron_valido', { p_candidato: headerSecret })"), 'llamada a la función SQL');
     assert(/let autorizado = motivo === 'ok';/.test(codigo), 'solo autoriza el estado ok');
     assert(MIGRACION.includes('create or replace function public.resumen_cartera_cron_valido(p_candidato text)'), 'la migración declara esa función con ese parámetro');
