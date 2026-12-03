@@ -15077,18 +15077,27 @@ async function notificarResidenteViaDM(tipo, titulo, detalle){
   }
 }
 
+// Cabeceras de las funciones de avisos (correo y push): la clave pública en `apikey` y el token
+// de la SESIÓN en `Authorization`, para que la función sepa quién avisa, como en las demás
+// llamadas a funciones. Sin sesión devuelve null y el aviso no se envía.
+async function cabecerasAvisos(){
+  const { data: { session } } = await sb.auth.getSession();
+  const token = session?.access_token;
+  if(!token) return null;
+  return { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${token}` };
+}
+
 // Envía un correo a los residentes del proyecto actual avisando de una novedad
 // en una observación o solicitud (según 'tipo'). No bloquea el flujo si falla:
 // solo registra el error en consola.
 async function notificarPorEmail(tipo, titulo, mensaje, numero){
   if(!currentProyecto) return;
   try{
+    const headers = await cabecerasAvisos();
+    if(!headers){ console.error('Error notificando por email: no hay sesión'); return; }
     const resp = await fetch(`${SUPABASE_URL}/functions/v1/notificar-observacion`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${SUPABASE_KEY}`
-      },
+      headers,
       body: JSON.stringify({
         proyectoId: currentProyecto,
         tipo,
@@ -15120,13 +15129,13 @@ async function notificarPorPush(tipo, titulo, mensaje){
     const emoji = tipo==='observacion' ? '🔍' : '📋';
     const proyectoNombre = proyectos.find(p=>p.id===currentProyecto)?.nombre||'';
 
+    const headers = await cabecerasAvisos();
+    if(!headers){ console.error('Error notificando por push: no hay sesión'); return; }
     const resp = await fetch(`${SUPABASE_URL}/functions/v1/enviar-push`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${SUPABASE_KEY}`
-      },
+      headers,
       body: JSON.stringify({
+        proyectoId: currentProyecto,
         usuarioIds,
         titulo: `${emoji} ${titulo}`,
         cuerpo: `${mensaje||''}${proyectoNombre?' — '+proyectoNombre:''}`,

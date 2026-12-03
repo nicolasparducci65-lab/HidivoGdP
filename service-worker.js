@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hidivo-v66';
+const CACHE_NAME = 'hidivo-v67';
 const ASSETS = [
   '/HidivoGdP/',
   '/HidivoGdP/index.html',
@@ -63,6 +63,16 @@ self.addEventListener('fetch', e => {
 
 // ── WEB PUSH ──
 
+// Un aviso solo puede abrir pantallas de la propia app. Cualquier otra dirección que traiga
+// (otro sitio, otro esquema, una ruta fuera de /HidivoGdP/) se cambia por la portada.
+function rutaDeLaApp(url){
+  try{
+    const u = new URL(url || '/HidivoGdP/', self.location.origin);
+    if(u.origin === self.location.origin && u.pathname.startsWith('/HidivoGdP/')) return u.pathname + u.search + u.hash;
+  }catch(err){ /* dirección mal formada: a la portada */ }
+  return '/HidivoGdP/';
+}
+
 // Recibir una notificación push del servidor y mostrarla
 self.addEventListener('push', e => {
   let datos = {};
@@ -77,7 +87,7 @@ self.addEventListener('push', e => {
     body: datos.cuerpo || '',
     icon: 'https://cdn.gamma.app/7qw1kgi7655gw0b/96beb8c70ba84669857fc94d2be25a07/original/logo-Hidivo.png',
     badge: 'https://cdn.gamma.app/7qw1kgi7655gw0b/96beb8c70ba84669857fc94d2be25a07/original/logo-Hidivo.png',
-    data: { url: datos.url || '/HidivoGdP/' },
+    data: { url: rutaDeLaApp(datos.url) },
     tag: datos.tag || undefined,
     renotify: !!datos.tag
   };
@@ -88,7 +98,8 @@ self.addEventListener('push', e => {
 // Click en la notificación: enfocar una pestaña existente o abrir una nueva
 self.addEventListener('notificationclick', e => {
   e.notification.close();
-  const url = e.notification.data?.url || '/HidivoGdP/';
+  // Se filtra otra vez: el aviso pudo mostrarlo una versión anterior, que guardaba la dirección tal cual
+  const url = rutaDeLaApp(e.notification.data?.url);
 
   e.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientsArr => {
