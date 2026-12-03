@@ -11,11 +11,13 @@
 // public.resumen_cartera_cron_valido, migración 20261202); o manualmente por un usuario admin
 // autenticado (Bearer JWT).
 //
-// Requiere: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY, ANTHROPIC_API_KEY
+// Requiere: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, ANTHROPIC_API_KEY y, para el push, la función
+//           SQL public.llamada_de_servicio (migración 20261203).
 // Opcional: RESUMEN_CARTERA_DESTINATARIOS = 'equipo' para enviarlo también a los
 //           fiscalizadores; sin él (o con otro valor) solo lo reciben los admins.
 // El secreto CRON_SECRET de las Edge Functions ya no se lee: la cabecera del cron solo se valida
-// contra Vault.
+// contra Vault. Tampoco se lee ya SUPABASE_ANON_KEY: a enviar-push se la llama con la clave de
+// servicio, y la respuesta dice cuál se usó («nueva» o «antigua»), nunca su valor.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -65,6 +67,60 @@ function fechaLegibleEcuador(): string {
 
 // Estados que puede devolver public.resumen_cartera_cron_valido (cualquier otra cosa es error_rpc).
 const ESTADOS_CRON = ['ok', 'no_coincide', 'sin_cabecera', 'sin_secreto', 'sin_vault'];
+
+// ── INICIO clave de servicio (bloque idéntico en resumen-cartera, enviar-push y notificar-observacion) ──
+// Supabase retira a principios de 2027 las claves antiguas (anon y service_role). La función
+// prueba primero la clave secreta nueva (SUPABASE_SECRET_KEYS: un JSON {nombre: clave}; se usa
+// «default») y después la antigua (SUPABASE_SERVICE_ROLE_KEY), y se queda con la primera que la
+// base reconoce como de servicio: la que puede ejecutar public.llamada_de_servicio() (migración
+// 20261203). No se compara ninguna cadena ni se mira el formato de la clave.
+const OPCIONES_CLIENTE = { auth: { persistSession: false, autoRefreshToken: false } };
+
+function clavesDeServicio(): { clave: string; origen: string }[] {
+  const lista: { clave: string; origen: string }[] = [];
+  try {
+    const nuevas = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || 'null');
+    const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
+    if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });
+  } catch (_e) { /* variable ausente o con otro formato: queda la antigua */ }
+  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
+  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
+  return lista;
+}
+
+// ¿Esta clave es de servicio? Se usa esa misma clave para llamar a public.llamada_de_servicio():
+// solo responde 'ok' si la API la acepta y la base la trata como service_role. Con la clave
+// pública de la app o con la sesión de un usuario la base responde «permission denied».
+async function esClaveDeServicio(clave: string): Promise<boolean> {
+  if (!clave || clave.length < 20 || clave.length > 2048) return false;
+  try {
+    const cliente = createClient(Deno.env.get('SUPABASE_URL')!, clave, OPCIONES_CLIENTE);
+    const { data, error } = await cliente.rpc('llamada_de_servicio');
+    return !error && data === 'ok';
+  } catch (_e) {
+    return false;
+  }
+}
+
+// La clave de servicio de esta función y su cliente. Se recuerda cinco minutos: si la clave se
+// rota o se desactiva, la función vuelve a elegir sin esperar a que Supabase la reinicie.
+// deno-lint-ignore no-explicit-any
+let _servicio: { sb: any; clave: string; origen: string; caduca: number } | null = null;
+async function servicio() {
+  if (_servicio && Date.now() < _servicio.caduca) return _servicio;
+  _servicio = null;
+  for (const c of clavesDeServicio()) {
+    if (await esClaveDeServicio(c.clave)) {
+      _servicio = {
+        sb: createClient(Deno.env.get('SUPABASE_URL')!, c.clave, OPCIONES_CLIENTE),
+        clave: c.clave, origen: c.origen, caduca: Date.now() + 5 * 60 * 1000
+      };
+      return _servicio;
+    }
+  }
+  return null;
+}
+// ── FIN clave de servicio ──
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
@@ -261,10 +317,12 @@ Deno.serve(async (req) => {
 
     const fechaLegible = fechaLegibleEcuador();
     const titulo = `Resumen de cartera — ${fechaLegible}`;
-    const anonKey = Deno.env.get('SUPABASE_ANON_KEY') || '';
     const supaUrl = Deno.env.get('SUPABASE_URL')!;
     const errores: string[] = [];
     let entregados = 0;
+    // Qué clave de servicio se usó para llamar a enviar-push: 'nueva', 'antigua' o null (ninguna
+    // válida, o no hubo push). Nunca el valor.
+    let claveDePush: string | null = null;
 
     for (const [, grupo] of grupos) {
       try {
@@ -295,11 +353,16 @@ Deno.serve(async (req) => {
           entregados++;
         }
 
-        // Web Push del grupo completo, reutilizando enviar-push (mecanismo existente)
+        // Web Push del grupo completo, reutilizando enviar-push. Esa función solo acepta la sesión
+        // de un usuario o una clave de servicio: aquí va la clave de servicio, en apikey y, por
+        // compatibilidad con la puerta de Supabase, también como Bearer.
         try {
+          const s = await servicio();
+          if (!s) throw new Error('sin clave de servicio válida');
+          claveDePush = s.origen;
           const pushResp = await fetch(`${supaUrl}/functions/v1/enviar-push`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+            headers: { 'Content-Type': 'application/json', 'apikey': s.clave, 'Authorization': `Bearer ${s.clave}` },
             body: JSON.stringify({
               usuarioIds: grupo.usuarios,
               titulo: `🌅 ${titulo}`,
@@ -317,7 +380,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    return json({ ok: true, proyectos: activos.length, grupos: grupos.size, entregados, destinatarios, errores });
+    return json({ ok: true, proyectos: activos.length, grupos: grupos.size, entregados, destinatarios, errores, clave_de_servicio: claveDePush });
 
   } catch (err) {
     console.error('resumen-cartera:', err);

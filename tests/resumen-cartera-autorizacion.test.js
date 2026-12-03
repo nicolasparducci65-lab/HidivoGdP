@@ -29,6 +29,9 @@ const MIGRACION = leer(path.join(RAIZ, 'supabase', 'migrations', '20261202_resum
 const SECRETO = 'zzz0secreto0del0cron0sintetico0123456789abcdef0123456789abcdef00';
 const VIEJO   = 'zzz0valor0antiguo0de0CRON_SECRET0123456789abcdef0123456789abcd00';
 const CLAVE_PUBLICA = 'zzz-clave-publica';
+// Claves de servicio del proyecto (sintéticas): la antigua, que es un JWT, y la nueva
+const CLAVE_SERVICIO = 'zzzcabecera.zzzclaveantiguadeservicio.zzzfirma';
+const CLAVE_NUEVA = 'zzz-clave-secreta-nueva-de-servicio';
 const TOKENS = { 'tok-admin': 'zzz-adm', 'tok-fis': 'zzz-fis' };
 const URL_FN = 'https://zzz.test/functions/v1/resumen-cartera';
 
@@ -51,8 +54,11 @@ const TEXTOS = [], CONSOLA = [];
 // Monta la función. `env`: secretos del entorno además de los fijos (CRON_SECRET no está salvo que
 // se pase). `rpc`: doble de sb.rpc; por defecto, la función SQL dice 'ok' solo para SECRETO.
 // `rpc: null` deja el cliente SIN rpc. `envLeidas` anota qué secretos del entorno pide la función.
-function montar({ env = {}, rpc, fx = fixture() } = {}){
-  const rpcLlamadas = [], authLlamadas = [], peticiones = [], consola = [], envLeidas = [];
+// `clavesValidas`: claves que la base reconoce como de servicio (public.llamada_de_servicio); las
+// preguntas quedan en `servicioLlamadas`, con la clave del cliente que preguntó. `push`: estado
+// HTTP con el que responde enviar-push.
+function montar({ env = {}, rpc, fx = fixture(), clavesValidas = [CLAVE_SERVICIO], push = 200 } = {}){
+  const rpcLlamadas = [], authLlamadas = [], peticiones = [], consola = [], envLeidas = [], servicioLlamadas = [], clientes = [];
   const sb = crearSb(fx, { auth: { getUser: async token => {
     authLlamadas.push(token);
     return TOKENS[token] ? { data: { user: { id: TOKENS[token] } }, error: null } : { data: { user: null }, error: { message: 'invalid JWT' } };
@@ -62,22 +68,33 @@ function montar({ env = {}, rpc, fx = fixture() } = {}){
     if(typeof rpc === 'function') return rpc(nombre, args);
     return { data: args && args.p_candidato === SECRETO ? 'ok' : 'no_coincide', error: null };
   };
-  const secretos = { ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: 'zzz-servicio', SUPABASE_ANON_KEY: 'zzz-anon', ...env };
+  // Cada cliente recuerda con qué clave se creó: la pregunta «¿esta clave es de servicio?» se
+  // contesta según esa clave; todo lo demás va al mismo cliente simulado.
+  const crear = (url, clave) => {
+    clientes.push(clave);
+    if(rpc === null) return sb;
+    return { ...sb, rpc: async (nombre, args) => {
+      if(nombre !== 'llamada_de_servicio') return sb.rpc(nombre, args);
+      servicioLlamadas.push(clave);
+      return clavesValidas.includes(clave) ? { data: 'ok', error: null } : { data: null, error: { code: '42501', message: 'permission denied for function llamada_de_servicio' } };
+    } };
+  };
+  const secretos = { ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: CLAVE_SERVICIO, ...env };
   const anotar = (...a) => { const linea = a.map(x => (x && x.stack) || (typeof x === 'string' ? x : JSON.stringify(x))).join(' '); consola.push(linea); CONSOLA.push(linea); };
   let manejador = null;
   const ctx = {
     console: { log: anotar, info: anotar, warn: anotar, error: anotar, debug: anotar },
     Response, URL,
-    __sb: sb,
+    __crear: crear,
     Deno: { env: { get: k => { envLeidas.push(k); return secretos[k]; } }, serve: h => { manejador = h; } },
     fetch: async (url, opciones) => {
-      peticiones.push({ url: String(url), cuerpo: opciones && opciones.body ? JSON.parse(opciones.body) : null });
+      peticiones.push({ url: String(url), cabeceras: opciones && opciones.headers, cuerpo: opciones && opciones.body ? JSON.parse(opciones.body) : null });
       if(String(url).includes('api.anthropic.com')) return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: 'ZZZ resumen de prueba' }] }), text: async () => '' };
-      return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+      return { ok: push >= 200 && push < 300, status: push, json: async () => ({}), text: async () => '' };
     }
   };
   vm.createContext(ctx);
-  const codigo = js.replace(/^import \{ createClient \} from [^\n]+$/m, 'const createClient = () => globalThis.__sb;');
+  const codigo = js.replace(/^import \{ createClient \} from [^\n]+$/m, 'const createClient = (...a) => globalThis.__crear(...a);');
   assert(codigo !== js, 'se sustituyó el import de supabase-js');
   vm.runInContext(codigo, ctx, { filename: 'resumen-cartera.js' });
   assert(typeof manejador === 'function', 'Deno.serve recibió el manejador');
@@ -88,7 +105,7 @@ function montar({ env = {}, rpc, fx = fixture() } = {}){
     TEXTOS.push(texto);
     return { status: resp.status, texto, cuerpo: JSON.parse(texto) };
   };
-  return { invocar, responder, sb, fx, rpcLlamadas, authLlamadas, peticiones, consola, envLeidas };
+  return { invocar, responder, sb, fx, rpcLlamadas, authLlamadas, peticiones, consola, envLeidas, servicioLlamadas, clientes };
 }
 // Cabeceras de la llamada del job: clave pública en Authorization y el secreto leído de Vault.
 const delCron = (secreto = SECRETO) => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + CLAVE_PUBLICA, 'x-cron-secret': secreto });
@@ -107,6 +124,51 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     igual(f.authLlamadas, [], 'con la cabecera válida no se consulta Auth');
     igual(f.fx.notificaciones.map(n => n.perfil_id + '/' + n.tipo), ['zzz-adm/resumen_cartera'], 'notificación del admin');
     igual(f.peticiones.filter(p => p.url.includes('/functions/v1/enviar-push')).length, 1, 'un push');
+    const push = f.peticiones.find(p => p.url.includes('/functions/v1/enviar-push'));
+    igual(push.cabeceras, { 'Content-Type': 'application/json', apikey: CLAVE_SERVICIO, Authorization: 'Bearer ' + CLAVE_SERVICIO }, 'el push va con la clave de servicio en apikey y como Bearer');
+    igual(push.cuerpo.usuarioIds, ['zzz-adm'], 'a los admins');
+    igual([r.cuerpo.clave_de_servicio, f.servicioLlamadas], ['antigua', [CLAVE_SERVICIO]], 'clave usada, tras preguntar a la base una vez');
+  });
+
+  await prueba('push: se llama a enviar-push con la clave de servicio que la base reconoce (la nueva si vale, la antigua si no); la clave anónima ya no se lee', async () => {
+    const NUEVAS = JSON.stringify({ default: CLAVE_NUEVA });
+    const cabecerasCon = clave => ({ 'Content-Type': 'application/json', apikey: clave, Authorization: 'Bearer ' + clave });
+    const pushDe = f => f.peticiones.filter(p => p.url.includes('/functions/v1/enviar-push'));
+    // Las dos claves en el entorno y las dos valen: la nueva
+    let f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS }, clavesValidas: [CLAVE_NUEVA, CLAVE_SERVICIO] });
+    let r = await f.invocar(delCron());
+    igual([r.status, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, [], 'nueva'], 'respuesta con las dos claves');
+    igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_NUEVA)], 'push con la clave nueva');
+    igual(f.servicioLlamadas, [CLAVE_NUEVA], 'se pregunta primero por la nueva y basta');
+    // La nueva está en el entorno pero la base no la reconoce: la antigua
+    f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS } });
+    r = await f.invocar(delCron());
+    igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio], [[], 'antigua'], 'respuesta cuando la nueva no vale');
+    igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_SERVICIO)], 'push con la antigua');
+    igual(f.servicioLlamadas, [CLAVE_NUEVA, CLAVE_SERVICIO], 'se preguntó por las dos, en orden');
+    // Claves antiguas retiradas: la nueva sigue sirviendo para el push
+    f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS }, clavesValidas: [CLAVE_NUEVA] });
+    r = await f.invocar(delCron());
+    igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio, pushDe(f).length], [[], 'nueva', 1], 'con las antiguas retiradas');
+    // Ninguna clave reconocida (o la migración 20261203 sin aplicar): el resumen se entrega igual, sin push, y queda dicho
+    for(const [que, opciones] of [['ninguna clave válida', { clavesValidas: [] }], ['ninguna válida y SUPABASE_SECRET_KEYS con otro formato', { clavesValidas: [], env: { SUPABASE_SECRET_KEYS: 'zzz' } }]]){
+      f = montar(opciones);
+      r = await f.invocar(delCron());
+      igual([r.status, r.cuerpo.entregados, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, 1, ['push grupo: sin clave de servicio válida'], null], que + ': respuesta');
+      igual([pushDe(f).length, f.fx.notificaciones.length], [0, 1], que + ': sin push, con la notificación guardada');
+    }
+    // enviar-push rechaza la llamada: queda en errores con su código
+    f = montar({ push: 401 });
+    r = await f.invocar(delCron());
+    igual([r.cuerpo.entregados, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [1, ['push grupo: HTTP 401'], 'antigua'], 'enviar-push responde 401');
+    // Por «Generar ahora» es igual; y nadie pide ya la clave anónima
+    f = montar();
+    r = await f.invocar(deLaApp('tok-admin'));
+    igual([r.cuerpo.clave_de_servicio, pushDe(f).map(p => p.cabeceras)], ['antigua', [cabecerasCon(CLAVE_SERVICIO)]], 'por la app');
+    assert(!f.envLeidas.includes('SUPABASE_ANON_KEY'), 'la función pidió SUPABASE_ANON_KEY');
+    assert(f.envLeidas.includes('SUPABASE_SECRET_KEYS') && f.envLeidas.includes('SUPABASE_SERVICE_ROLE_KEY'), 'se miran las dos claves de servicio: ' + [...new Set(f.envLeidas)].join(', '));
+    // La clave nunca sale en la respuesta: solo «nueva» o «antigua»
+    assert(!r.texto.includes(CLAVE_SERVICIO) && !r.texto.includes(CLAVE_NUEVA), 'la respuesta lleva una clave');
   });
 
   await prueba('cron: una cabecera que no es el secreto → 401 con motivo no_coincide, sin leer ni enviar nada', async () => {
@@ -201,7 +263,7 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
   });
 
   await prueba('sin el diagnóstico temporal: la función ni pregunta por CRON_SECRET y sus respuestas no llevan nada de él', async () => {
-    const ENTREGADO = { ok: true, proyectos: 1, grupos: 1, entregados: 1, destinatarios: 'admins', errores: [] };
+    const ENTREGADO = { ok: true, proyectos: 1, grupos: 1, entregados: 1, destinatarios: 'admins', errores: [], clave_de_servicio: 'antigua' };
     // Esté como esté CRON_SECRET en el entorno (o no esté), el cuerpo es el mismo y nadie lo lee
     for(const env of [{}, { CRON_SECRET: '' }, { CRON_SECRET: SECRETO }, { CRON_SECRET: VIEJO }, { CRON_SECRET: SECRETO + '\n' }, { CRON_SECRET: ' ' + SECRETO }]){
       const que = (env.CRON_SECRET === undefined ? 'entorno sin CRON_SECRET' : 'CRON_SECRET de ' + env.CRON_SECRET.length + ' caracteres') + ': ';
@@ -283,7 +345,7 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
 
   await prueba('ni la cabecera ni el secreto salen en ninguna respuesta ni en la consola', () => {
     assert(TEXTOS.length >= 30, 'respuestas revisadas: ' + TEXTOS.length);
-    for(const valor of [SECRETO, VIEJO, 'zzz0otra0cosa']){
+    for(const valor of [SECRETO, VIEJO, 'zzz0otra0cosa', CLAVE_SERVICIO, CLAVE_NUEVA]){
       assert(!TEXTOS.some(t => t.includes(valor)), 'alguna respuesta lleva ' + valor.slice(0, 12) + '…');
       assert(!CONSOLA.some(t => t.includes(valor)), 'la consola lleva ' + valor.slice(0, 12) + '…');
     }
