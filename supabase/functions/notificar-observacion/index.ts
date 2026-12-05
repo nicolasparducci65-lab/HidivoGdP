@@ -11,14 +11,21 @@
 //
 // Destinatarios: los residentes de ESE proyecto menos quien avisa. Con sesión, quien avisa es el
 // usuario de la sesión: el `autorId` que mande la app ya no se lee.
+// La sesión se valida preguntando a Auth con la clave PÚBLICA (la que manda la app en apikey o la
+// del entorno) y el token del usuario, igual que hace la propia app; no depende de la clave de
+// servicio. El 401 dice el motivo (sin_credenciales, clave_no_valida o sesion_no_valida, este
+// último con lo que respondió Auth) y nunca un valor. TEMPORAL: las respuestas a un admin global
+// llevan `diagnostico_sesion` (ver diagnosticoSesion), hasta confirmar la causa del fallo del
+// 4-dic-2026.
+//
 // Límites: `tipo` de una lista cerrada, título de 150 caracteres, mensaje de 1.000 y número de
 // 20. Todo lo que llega se escapa antes de meterlo en el HTML del correo. La respuesta no lleva
 // direcciones de correo.
 //
 // Requiere: SUPABASE_URL, RESEND_API_KEY y la clave de servicio que inyecta Supabase
-// (SUPABASE_SECRET_KEYS o, mientras exista, SUPABASE_SERVICE_ROLE_KEY), más la función SQL
-// public.llamada_de_servicio (migración 20261203). Ya no usa el secreto manual SERVICE_ROLE_KEY
-// ni lleva escrita la dirección del proyecto.
+// (SUPABASE_SERVICE_ROLE_KEY mientras la base la reconozca; después, la de SUPABASE_SECRET_KEYS),
+// más la función SQL public.llamada_de_servicio (migración 20261203). Ya no usa el secreto manual
+// SERVICE_ROLE_KEY ni lleva escrita la dirección del proyecto.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -33,21 +40,23 @@ const json = (body: unknown, status = 200) =>
 
 // ── INICIO clave de servicio (bloque idéntico en resumen-cartera, enviar-push y notificar-observacion) ──
 // Supabase retira a principios de 2027 las claves antiguas (anon y service_role). La función
-// prueba primero la clave secreta nueva (SUPABASE_SECRET_KEYS: un JSON {nombre: clave}; se usa
-// «default») y después la antigua (SUPABASE_SERVICE_ROLE_KEY), y se queda con la primera que la
-// base reconoce como de servicio: la que puede ejecutar public.llamada_de_servicio() (migración
-// 20261203). No se compara ninguna cadena ni se mira el formato de la clave.
+// prueba primero la clave de servicio antigua (SUPABASE_SERVICE_ROLE_KEY), que es la que usan hoy
+// todas las funciones del proyecto, y después la secreta nueva (SUPABASE_SECRET_KEYS: un JSON
+// {nombre: clave}; se usa «default»), y se queda con la primera que la base reconoce como de
+// servicio: la que puede ejecutar public.llamada_de_servicio() (migración 20261203). No se compara
+// ninguna cadena ni se mira el formato de la clave. Cuando Supabase desactive la antigua, la base
+// dejará de reconocerla y la función pasará sola a la nueva.
 const OPCIONES_CLIENTE = { auth: { persistSession: false, autoRefreshToken: false } };
 
 function clavesDeServicio(): { clave: string; origen: string }[] {
   const lista: { clave: string; origen: string }[] = [];
+  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
+  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
   try {
     const nuevas = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || 'null');
     const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
     if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });
   } catch (_e) { /* variable ausente o con otro formato: queda la antigua */ }
-  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
-  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
   return lista;
 }
 
@@ -88,9 +97,61 @@ async function servicio() {
 // ── INICIO quién llama (bloque idéntico en enviar-push y notificar-observacion) ──
 // Desplegar con --no-verify-jwt. La puerta de Supabase solo mira que venga ALGUNA clave, y deja
 // pasar a cualquiera que tenga la clave pública de la app: el control se hace aquí.
-//   · La app manda el token de la SESIÓN en Authorization (y la clave pública en apikey).
+//   · La app manda el token de la SESIÓN en Authorization y la clave pública en apikey.
 //   · Otra función manda la clave de servicio en apikey (y también como Bearer).
-type Llamador = { tipo: 'servicio' } | { tipo: 'usuario'; userId: string } | { tipo: 'nadie'; motivo: string };
+type Llamador =
+  | { tipo: 'servicio' }
+  | { tipo: 'usuario'; userId: string; validadaCon: string }
+  | { tipo: 'nadie'; motivo: string; detalle?: string };
+
+// Claves públicas con las que se puede preguntar a Auth por una sesión: la que mandó la app en
+// apikey y, por si no vino, las del entorno (la nueva y la anónima antigua).
+function clavesPublicas(apikey: string): string[] {
+  const lista: string[] = [];
+  if (apikey) lista.push(apikey);
+  try {
+    const nuevas = JSON.parse(Deno.env.get('SUPABASE_PUBLISHABLE_KEYS') || 'null');
+    const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
+    if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push(porDefecto.trim());
+  } catch (_e) { /* variable ausente o con otro formato */ }
+  const antigua = (Deno.env.get('SUPABASE_ANON_KEY') || '').trim();
+  if (antigua) lista.push(antigua);
+  return [...new Set(lista)];
+}
+
+// Lo que responde Auth cuando se le pregunta de quién es un token, con el cliente que se le pase:
+// el id del usuario, o el estado y el código del rechazo (nunca un valor).
+// deno-lint-ignore no-explicit-any
+async function preguntarASesion(cliente: any, token: string): Promise<{ userId: string | null; detalle: string }> {
+  try {
+    const { data, error } = await cliente.auth.getUser(token);
+    if (!error && data?.user?.id) return { userId: data.user.id, detalle: 'ok' };
+    return { userId: null, detalle: 'auth ' + (error?.status ?? 'sin estado') + (error?.code ? ' ' + error.code : '') };
+  } catch (_e) {
+    return { userId: null, detalle: 'auth no respondió' };
+  }
+}
+
+// ¿De quién es esta sesión? Se pregunta a Auth igual que lo hace la propia app: con la clave
+// PÚBLICA en apikey y el token del usuario en Authorization, que es la única combinación que
+// Supabase documenta. El cliente de servicio queda como último recurso: con una clave secreta
+// nueva en apikey Supabase no dice qué hace con el token de un usuario, y el 4-dic-2026 la
+// versión que validaba la sesión solo con el cliente de servicio respondió 401 en producción.
+// deno-lint-ignore no-explicit-any
+async function usuarioDeLaSesion(token: string, apikey: string, sb: any): Promise<{ userId: string | null; validadaCon: string; detalle: string }> {
+  let detalle = '';
+  for (const clave of clavesPublicas(apikey)) {
+    if (clave === token || clave.length < 20 || clave.length > 2048) continue;
+    const r = await preguntarASesion(createClient(Deno.env.get('SUPABASE_URL')!, clave, OPCIONES_CLIENTE), token);
+    if (r.userId) return { userId: r.userId, validadaCon: 'clave_publica', detalle: 'ok' };
+    detalle = r.detalle;
+  }
+  const r = await preguntarASesion(sb, token);
+  if (r.userId) return { userId: r.userId, validadaCon: 'clave_de_servicio', detalle: 'ok' };
+  // Lo que se cuenta es lo que respondió Auth por el camino normal (clave pública); si no hubo
+  // ninguna clave pública con la que preguntar, lo que respondió al cliente de servicio.
+  return { userId: null, validadaCon: 'ninguna', detalle: detalle || r.detalle };
+}
 
 // deno-lint-ignore no-explicit-any
 async function quienLlama(req: Request, sb: any): Promise<Llamador> {
@@ -98,38 +159,59 @@ async function quienLlama(req: Request, sb: any): Promise<Llamador> {
   const apikey = (req.headers.get('apikey') || '').trim();
   if (!bearer && !apikey) return { tipo: 'nadie', motivo: 'sin_credenciales' };
   // Sesión de usuario: un token con forma de JWT que no sea la misma clave que viene en apikey
-  if (bearer && bearer !== apikey && bearer.split('.').length === 3) {
-    try {
-      const { data, error } = await sb.auth.getUser(bearer);
-      if (!error && data?.user?.id) return { tipo: 'usuario', userId: data.user.id };
-    } catch (_e) { /* no es una sesión: se mira si es una clave de servicio */ }
+  const pareceSesion = !!bearer && bearer !== apikey && bearer.split('.').length === 3;
+  let detalle = '';
+  if (pareceSesion) {
+    const s = await usuarioDeLaSesion(bearer, apikey, sb);
+    if (s.userId) return { tipo: 'usuario', userId: s.userId, validadaCon: s.validadaCon };
+    detalle = s.detalle;
   }
   // Clave de servicio: la de apikey y, si no lo es, la del Bearer
   if (apikey && await esClaveDeServicio(apikey)) return { tipo: 'servicio' };
   if (bearer && bearer !== apikey && await esClaveDeServicio(bearer)) return { tipo: 'servicio' };
-  return { tipo: 'nadie', motivo: 'credenciales_no_validas' };
+  // El motivo distingue un token de sesión que Auth no dio por bueno (con lo que respondió Auth)
+  // de una clave que no es de servicio (por ejemplo, la app anterior a la v67, que mandaba la
+  // clave pública como Bearer).
+  return pareceSesion ? { tipo: 'nadie', motivo: 'sesion_no_valida', detalle } : { tipo: 'nadie', motivo: 'clave_no_valida' };
+}
+
+// TEMPORAL: para confirmar por qué falló el bloque 2 el 4-dic-2026. Dice, SIN ningún
+// valor, con qué se validó la sesión, qué clave de servicio usa la función y qué responde Auth
+// cuando se le pregunta por esa misma sesión con cada clave de servicio del entorno (la antigua y
+// la nueva). Solo se calcula cuando avisa un admin global. Se quita cuando se sepa.
+async function diagnosticoSesion(req: Request, validadaCon: string): Promise<Record<string, unknown>> {
+  const token = (req.headers.get('Authorization') || '').replace(/^Bearer(\s+|$)/i, '').trim();
+  const s = await servicio();
+  const d: Record<string, unknown> = { validada_con: validadaCon, clave_de_servicio: s ? s.origen : 'ninguna' };
+  for (const c of clavesDeServicio()) {
+    const r = await preguntarASesion(createClient(Deno.env.get('SUPABASE_URL')!, c.clave, OPCIONES_CLIENTE), token);
+    d['sesion_con_clave_' + c.origen] = r.detalle;
+  }
+  return d;
 }
 
 // Roles de proyecto que tienen en la app las pantallas desde las que se avisa.
 const ROLES_QUE_AVISAN = ['fiscalizador', 'residente'];
 
-// ¿Puede esta persona disparar avisos de este proyecto? Admin global, admin de la empresa gestora
-// del proyecto (la misma regla que el resto de funciones) o miembro con uno de esos roles.
+// ¿Con qué rol puede esta persona disparar avisos de este proyecto? 'admin' (admin global),
+// 'admin_empresa' (admin de la empresa gestora del proyecto: la misma regla que el resto de
+// funciones), el rol de su membresía si es uno de los que avisan, o null si no puede.
 // deno-lint-ignore no-explicit-any
-async function puedeAvisar(sb: any, userId: string, proyectoId: string): Promise<boolean> {
+async function rolParaAvisar(sb: any, userId: string, proyectoId: string): Promise<string | null> {
   const { data: perfil, error: errPerfil } = await sb.from('perfiles').select('rol, empresa_id').eq('id', userId).maybeSingle();
   if (errPerfil) throw new Error('No se pudo leer el perfil de quien avisa');
-  if (perfil?.rol === 'admin') return true;
+  if (perfil?.rol === 'admin') return 'admin';
   if (perfil?.rol === 'admin_empresa' && perfil.empresa_id) {
     const { data: proyecto } = await sb.from('proyectos').select('empresa_id').eq('id', proyectoId).maybeSingle();
     if (proyecto?.empresa_id && proyecto.empresa_id === perfil.empresa_id) {
       const { data: empresa } = await sb.from('empresas').select('es_gestora, activa').eq('id', perfil.empresa_id).maybeSingle();
-      if (empresa?.es_gestora === true && empresa?.activa === true) return true;
+      if (empresa?.es_gestora === true && empresa?.activa === true) return 'admin_empresa';
     }
   }
   const { data: membresias, error: errMiembro } = await sb.from('proyecto_miembros').select('rol').eq('usuario_id', userId).eq('proyecto_id', proyectoId);
   if (errMiembro) throw new Error('No se pudo leer la membresía de quien avisa');
-  return (membresias || []).some((m: { rol: string }) => ROLES_QUE_AVISAN.includes(m.rol));
+  const membresia = (membresias || []).find((m: { rol: string }) => ROLES_QUE_AVISAN.includes(m.rol));
+  return membresia ? membresia.rol : null;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -192,7 +274,12 @@ Deno.serve(async (req) => {
 
     // ── Quién llama (antes de leer nada) ──
     const quien = await quienLlama(req, sb);
-    if (quien.tipo === 'nadie') return json({ error: 'No autorizado', motivo: quien.motivo }, 401);
+    if (quien.tipo === 'nadie') {
+      return json({ error: 'No autorizado', motivo: quien.motivo, ...(quien.detalle ? { detalle: quien.detalle } : {}) }, 401);
+    }
+    // TEMPORAL: diagnóstico de la sesión (ver diagnosticoSesion); va en las respuestas al admin
+    let diagnostico: Record<string, unknown> | null = null;
+    const conDiagnostico = () => (diagnostico ? { diagnostico_sesion: diagnostico } : {});
 
     // deno-lint-ignore no-explicit-any
     let pedido: any = null;
@@ -207,8 +294,12 @@ Deno.serve(async (req) => {
     if (!Object.prototype.hasOwnProperty.call(TEXTOS, tipo)) return json({ error: 'tipo no válido' }, 400);
     const textos = TEXTOS[tipo];
 
-    if (quien.tipo === 'usuario' && !(await puedeAvisar(sb, quien.userId, proyectoId))) {
-      return json({ error: 'No autorizado: no puedes enviar avisos de este proyecto', motivo: 'sin_permiso_en_el_proyecto' }, 403);
+    if (quien.tipo === 'usuario') {
+      const rol = await rolParaAvisar(sb, quien.userId, proyectoId);
+      if (!rol) {
+        return json({ error: 'No autorizado: no puedes enviar avisos de este proyecto', motivo: 'sin_permiso_en_el_proyecto' }, 403);
+      }
+      if (rol === 'admin') diagnostico = await diagnosticoSesion(req, quien.validadaCon);
     }
 
     const mensaje = texto(pedido.mensaje, 1000, true);
@@ -220,17 +311,17 @@ Deno.serve(async (req) => {
     // 1. Nombre del proyecto
     const { data: proyecto, error: errProy } = await sb.from('proyectos').select('id, nombre').eq('id', proyectoId).maybeSingle();
     if (errProy) throw new Error('No se pudo leer el proyecto');
-    if (!proyecto) return json({ ok: true, mensaje: 'Proyecto no encontrado', enviados: 0 });
+    if (!proyecto) return json({ ok: true, mensaje: 'Proyecto no encontrado', enviados: 0, ...conDiagnostico() });
 
     // 2. Miembros con rol 'residente' en ese proyecto, menos quien avisa
     const { data: miembros, error: errMiembros } = await sb.from('proyecto_miembros')
       .select('usuario_id').eq('proyecto_id', proyectoId).eq('rol', 'residente');
     if (errMiembros) throw new Error('No se pudo leer los residentes del proyecto');
-    if (!miembros || !miembros.length) return json({ ok: true, mensaje: 'Sin residentes asignados', enviados: 0 });
+    if (!miembros || !miembros.length) return json({ ok: true, mensaje: 'Sin residentes asignados', enviados: 0, ...conDiagnostico() });
 
     const ids: string[] = miembros.map((m: { usuario_id: string }) => m.usuario_id);
     const idsResidentes = [...new Set(ids)].filter(id => id && id !== autorId);
-    if (!idsResidentes.length) return json({ ok: true, mensaje: 'Sin destinatarios (autor es el unico residente)', enviados: 0 });
+    if (!idsResidentes.length) return json({ ok: true, mensaje: 'Sin destinatarios (autor es el unico residente)', enviados: 0, ...conDiagnostico() });
 
     // 3. Correos y nombres de esos residentes
     const { data: perfiles, error: errPerfiles } = await sb.from('perfiles').select('id, email, nombre').in('id', idsResidentes);
@@ -299,7 +390,7 @@ Deno.serve(async (req) => {
       else errores.push(`Resend ${resp.status}`);
     }
 
-    return json({ ok: true, enviados, total: (perfiles || []).length, errores });
+    return json({ ok: true, enviados, total: (perfiles || []).length, errores, ...conDiagnostico() });
 
   } catch (err) {
     console.error('notificar-observacion:', (err as Error).message);

@@ -17,7 +17,8 @@
 //           fiscalizadores; sin él (o con otro valor) solo lo reciben los admins.
 // El secreto CRON_SECRET de las Edge Functions ya no se lee: la cabecera del cron solo se valida
 // contra Vault. Tampoco se lee ya SUPABASE_ANON_KEY: a enviar-push se la llama con la clave de
-// servicio, y la respuesta dice cuál se usó («nueva» o «antigua»), nunca su valor.
+// servicio (la antigua mientras la base la reconozca; después, la nueva), y la respuesta dice cuál
+// se usó («antigua» o «nueva»), nunca su valor.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -70,21 +71,23 @@ const ESTADOS_CRON = ['ok', 'no_coincide', 'sin_cabecera', 'sin_secreto', 'sin_v
 
 // ── INICIO clave de servicio (bloque idéntico en resumen-cartera, enviar-push y notificar-observacion) ──
 // Supabase retira a principios de 2027 las claves antiguas (anon y service_role). La función
-// prueba primero la clave secreta nueva (SUPABASE_SECRET_KEYS: un JSON {nombre: clave}; se usa
-// «default») y después la antigua (SUPABASE_SERVICE_ROLE_KEY), y se queda con la primera que la
-// base reconoce como de servicio: la que puede ejecutar public.llamada_de_servicio() (migración
-// 20261203). No se compara ninguna cadena ni se mira el formato de la clave.
+// prueba primero la clave de servicio antigua (SUPABASE_SERVICE_ROLE_KEY), que es la que usan hoy
+// todas las funciones del proyecto, y después la secreta nueva (SUPABASE_SECRET_KEYS: un JSON
+// {nombre: clave}; se usa «default»), y se queda con la primera que la base reconoce como de
+// servicio: la que puede ejecutar public.llamada_de_servicio() (migración 20261203). No se compara
+// ninguna cadena ni se mira el formato de la clave. Cuando Supabase desactive la antigua, la base
+// dejará de reconocerla y la función pasará sola a la nueva.
 const OPCIONES_CLIENTE = { auth: { persistSession: false, autoRefreshToken: false } };
 
 function clavesDeServicio(): { clave: string; origen: string }[] {
   const lista: { clave: string; origen: string }[] = [];
+  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
+  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
   try {
     const nuevas = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || 'null');
     const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
     if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });
   } catch (_e) { /* variable ausente o con otro formato: queda la antigua */ }
-  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
-  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
   return lista;
 }
 

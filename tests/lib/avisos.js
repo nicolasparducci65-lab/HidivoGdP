@@ -28,8 +28,11 @@ const ID = {
 };
 const USUARIOS = ['admin', 'fis', 'res1', 'res2', 'res3', 'vis', 'cli', 'sst', 'bod', 'fuera', 'adminEmp', 'adminEmpOtra', 'fisP2', 'sinPerfil'];
 
+// Las cuatro claves de un proyecto, como en producción: la pública nueva (la que lleva la app) y
+// la anónima antigua; la de servicio antigua y la secreta nueva. Las antiguas son JWT (tres
+// partes separadas por puntos); las nuevas no.
 const CLAVE_PUBLICA = 'zzz-clave-publica-de-la-app';
-// La clave de servicio antigua es un JWT: tres partes separadas por puntos
+const CLAVE_ANONIMA = 'zzzcabecera.zzzclaveanonimaantigua.zzzfirma';
 const CLAVE_ANTIGUA = 'zzzcabecera.zzzclaveantiguadeservicio.zzzfirma';
 const CLAVE_NUEVA = 'zzz-clave-secreta-nueva-de-servicio';
 // Token de la sesión de cada usuario (también con forma de JWT)
@@ -64,16 +67,24 @@ function fixture(){
   };
 }
 
-// Monta una función. Opciones:
+// Monta una función. Por defecto el entorno es el de PRODUCCIÓN: las cuatro claves inyectadas
+// (antiguas y nuevas) y las dos de servicio válidas. Opciones:
 //   fx             fixture (se comparte entre todos los clientes que cree la función)
 //   env            variables de entorno además de las fijas (undefined quita una)
-//   clavesValidas  claves que la API acepta como de servicio (por defecto, solo la antigua)
+//   clavesValidas  claves que la API acepta como de servicio (por defecto, la antigua y la nueva)
+//   sesionConClaveSecreta  qué hace Auth cuando le preguntan por la sesión de un usuario con una
+//                  clave SECRETA nueva en apikey. Supabase no lo documenta. 'rechaza' (por
+//                  defecto): responde 401, que es como se comportó producción el 4-dic-2026;
+//                  'acepta': devuelve el usuario. Las funciones tienen que valer en los dos casos.
+//   authCaido      Auth no responde: getUser lanza
 //   sinFuncionSql  la base no tiene public.llamada_de_servicio (migración sin aplicar)
 //   pushFalla      endpoint → código HTTP con el que falla web-push (o 0 = sin respuesta)
 //   resendEstado   correo → código HTTP que responde Resend (por defecto 200)
 //   reloj          { t } para mover Date.now() a mano (la clave de servicio se recuerda 5 minutos)
-function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_ANTIGUA], sinFuncionSql = false, pushFalla = null, resendEstado = null, reloj = null } = {}){
-  const fuente = stripTypeScriptTypes(leer(rutaFuncion(slug)).replace(/\r\n/g, '\n'));
+//   alterar        fuente → fuente: cambia el index.ts EN MEMORIA antes de ejecutarlo (comoEl4Dic)
+function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_ANTIGUA, CLAVE_NUEVA], sesionConClaveSecreta = 'rechaza', authCaido = false, sinFuncionSql = false, pushFalla = null, resendEstado = null, reloj = null, alterar = null } = {}){
+  const original = leer(rutaFuncion(slug)).replace(/\r\n/g, '\n');
+  const fuente = stripTypeScriptTypes(alterar ? alterar(original) : original);
   const codigo = fuente
     .replace(/^import \{ createClient \} from [^\n]+$/m, 'const createClient = (...a) => globalThis.__crear(...a);')
     .replace(/^import webpush from [^\n]+$/m, 'const webpush = globalThis.__webpush;');
@@ -83,10 +94,18 @@ function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_
   function crear(url, clave, opciones){
     estado.clientes.push({ url, clave, opciones });
     const valida = () => clavesValidas.includes(clave);
+    const esPublica = clave === CLAVE_PUBLICA || clave === CLAVE_ANONIMA;
+    // Auth (/auth/v1/user), tal como lo llama supabase-js: apikey = la clave del cliente y
+    // Authorization = el token por el que se pregunta.
     const sb = crearSb(fx, { auth: { getUser: async token => {
       estado.getUser.push({ token, conClave: clave });
-      if(!valida()) return { data: { user: null }, error: { status: 401, message: 'Invalid API key' } };
-      return USUARIO_DE[token] ? { data: { user: { id: USUARIO_DE[token] } }, error: null } : { data: { user: null }, error: { status: 401, message: 'invalid JWT' } };
+      if(authCaido) throw new Error('ZZZ Auth no responde');
+      if(!esPublica && !valida()) return { data: { user: null }, error: { status: 401, message: 'Invalid API key' } };
+      // Lo que Supabase no documenta: una clave SECRETA nueva en apikey con el token de un usuario
+      if(clave === CLAVE_NUEVA && sesionConClaveSecreta === 'rechaza'){
+        return { data: { user: null }, error: { status: 401, message: 'ZZZ la puerta no acepta el token de un usuario con una clave secreta' } };
+      }
+      return USUARIO_DE[token] ? { data: { user: { id: USUARIO_DE[token] } }, error: null } : { data: { user: null }, error: { status: 403, code: 'bad_jwt', message: 'invalid JWT' } };
     } } });
     const from0 = sb.from;
     sb.from = tabla => {
@@ -100,13 +119,15 @@ function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_
       estado.rpc.push({ nombre, conClave: clave });
       if(nombre !== 'llamada_de_servicio' || sinFuncionSql) return { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.' + nombre } };
       if(valida()) return { data: 'ok', error: null };
-      if(clave === CLAVE_PUBLICA || USUARIO_DE[clave]) return { data: null, error: { code: '42501', message: 'permission denied for function llamada_de_servicio' } };
+      if(esPublica || USUARIO_DE[clave]) return { data: null, error: { code: '42501', message: 'permission denied for function llamada_de_servicio' } };
       return { data: null, error: { status: 401, message: 'Invalid API key' } };
     };
     return sb;
   }
 
-  const variables = { SUPABASE_URL: URL_BASE, SUPABASE_SERVICE_ROLE_KEY: CLAVE_ANTIGUA,
+  const variables = { SUPABASE_URL: URL_BASE,
+    SUPABASE_SERVICE_ROLE_KEY: CLAVE_ANTIGUA, SUPABASE_ANON_KEY: CLAVE_ANONIMA,
+    SUPABASE_SECRET_KEYS: JSON.stringify({ default: CLAVE_NUEVA }), SUPABASE_PUBLISHABLE_KEYS: JSON.stringify({ default: CLAVE_PUBLICA }),
     VAPID_PUBLIC_KEY: 'zzz-vapid-publica', VAPID_PRIVATE_KEY: 'zzz-vapid-privada', RESEND_API_KEY: 'zzz-resend', ...env };
   const anotar = (...a) => estado.consola.push(a.map(x => String(x && x.message || x)).join(' '));
   let manejador = null;
@@ -155,6 +176,24 @@ function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_
   return { slug, url, fx, estado, invocar, responder, enviados };
 }
 
+// La lógica que falló en producción el 4-dic-2026, como dos sustituciones sobre el fuente de hoy:
+// la función vuelve a elegir primero la clave secreta nueva y a validar la sesión SOLO con su
+// cliente de servicio. Se usa (montarFuncion con `alterar: comoEl4Dic`) para comprobar que este
+// arnés reproduce aquel 401: las pruebas de entonces no lo vieron porque su doble de Auth daba
+// por buena cualquier sesión preguntada con una clave de servicio.
+const COMO_EL_4_DIC = [
+  ["if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });",
+   "if (typeof porDefecto === 'string' && porDefecto.trim()) lista.unshift({ clave: porDefecto.trim(), origen: 'nueva' });"],
+  ['for (const clave of clavesPublicas(apikey)) {', 'for (const clave of ([] as string[])) {']
+];
+function comoEl4Dic(fuente){
+  for(const [viejo, nuevo] of COMO_EL_4_DIC){
+    assert(fuente.split(viejo).length === 2, 'comoEl4Dic: el fuente ya no tiene una sola vez «' + viejo.slice(0, 60) + '…»');
+    fuente = fuente.replace(viejo, () => nuevo);
+  }
+  return fuente;
+}
+
 // Cabeceras de cada clase de llamador
 const deLaApp = usuario => ({ 'Content-Type': 'application/json', apikey: CLAVE_PUBLICA, Authorization: 'Bearer ' + TOKEN[usuario] });
 const deOtraFuncion = (clave = CLAVE_ANTIGUA) => ({ 'Content-Type': 'application/json', apikey: clave, Authorization: 'Bearer ' + clave });
@@ -170,4 +209,4 @@ function bloque(slug, nombre){
   return fuente.slice(fuente.indexOf('\n', ini) + 1, fin);
 }
 
-module.exports = { rutaFuncion, U, ID, USUARIOS, TOKEN, CLAVE_PUBLICA, CLAVE_ANTIGUA, CLAVE_NUEVA, URL_BASE, fixture, montarFuncion, deLaApp, deOtraFuncion, deLaAppAntigua, bloque };
+module.exports = { rutaFuncion, U, ID, USUARIOS, TOKEN, CLAVE_PUBLICA, CLAVE_ANONIMA, CLAVE_ANTIGUA, CLAVE_NUEVA, URL_BASE, fixture, montarFuncion, comoEl4Dic, deLaApp, deOtraFuncion, deLaAppAntigua, bloque };

@@ -130,26 +130,28 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     igual([r.cuerpo.clave_de_servicio, f.servicioLlamadas], ['antigua', [CLAVE_SERVICIO]], 'clave usada, tras preguntar a la base una vez');
   });
 
-  await prueba('push: se llama a enviar-push con la clave de servicio que la base reconoce (la nueva si vale, la antigua si no); la clave anónima ya no se lee', async () => {
+  await prueba('push: se llama a enviar-push con la clave de servicio que la base reconoce (la antigua mientras valga, la nueva cuando no); la clave anónima ya no se lee', async () => {
     const NUEVAS = JSON.stringify({ default: CLAVE_NUEVA });
     const cabecerasCon = clave => ({ 'Content-Type': 'application/json', apikey: clave, Authorization: 'Bearer ' + clave });
     const pushDe = f => f.peticiones.filter(p => p.url.includes('/functions/v1/enviar-push'));
-    // Las dos claves en el entorno y las dos valen: la nueva
+    // Producción hoy: las dos claves en el entorno y las dos valen. Se usa la antigua, la de siempre.
     let f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS }, clavesValidas: [CLAVE_NUEVA, CLAVE_SERVICIO] });
     let r = await f.invocar(delCron());
-    igual([r.status, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, [], 'nueva'], 'respuesta con las dos claves');
-    igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_NUEVA)], 'push con la clave nueva');
-    igual(f.servicioLlamadas, [CLAVE_NUEVA], 'se pregunta primero por la nueva y basta');
-    // La nueva está en el entorno pero la base no la reconoce: la antigua
+    igual([r.status, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, [], 'antigua'], 'respuesta con las dos claves');
+    igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_SERVICIO)], 'push con la clave antigua');
+    igual(f.servicioLlamadas, [CLAVE_SERVICIO], 'se pregunta primero por la antigua y basta');
+    // La nueva está en el entorno pero la base no la reconoce: la antigua, sin preguntar por la otra
     f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS } });
     r = await f.invocar(delCron());
     igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio], [[], 'antigua'], 'respuesta cuando la nueva no vale');
     igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_SERVICIO)], 'push con la antigua');
-    igual(f.servicioLlamadas, [CLAVE_NUEVA, CLAVE_SERVICIO], 'se preguntó por las dos, en orden');
-    // Claves antiguas retiradas: la nueva sigue sirviendo para el push
+    igual(f.servicioLlamadas, [CLAVE_SERVICIO], 'solo se preguntó por la antigua');
+    // Supabase retira las claves antiguas: la base deja de reconocer la antigua y el push pasa solo a la nueva
     f = montar({ env: { SUPABASE_SECRET_KEYS: NUEVAS }, clavesValidas: [CLAVE_NUEVA] });
     r = await f.invocar(delCron());
-    igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio, pushDe(f).length], [[], 'nueva', 1], 'con las antiguas retiradas');
+    igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio], [[], 'nueva'], 'con las antiguas retiradas');
+    igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_NUEVA)], 'push con la clave nueva');
+    igual(f.servicioLlamadas, [CLAVE_SERVICIO, CLAVE_NUEVA], 'se preguntó por las dos, en orden');
     // Ninguna clave reconocida (o la migración 20261203 sin aplicar): el resumen se entrega igual, sin push, y queda dicho
     for(const [que, opciones] of [['ninguna clave válida', { clavesValidas: [] }], ['ninguna válida y SUPABASE_SECRET_KEYS con otro formato', { clavesValidas: [], env: { SUPABASE_SECRET_KEYS: 'zzz' } }]]){
       f = montar(opciones);

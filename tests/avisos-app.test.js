@@ -6,14 +6,19 @@
 //   3) sin sesión o sin proyecto no se llama a nada, y un fallo no rompe el flujo de quien avisa;
 //   4) funcionan de punta a punta contra las funciones enviar-push y notificar-observacion del
 //      repo, que comprueban quién llama: el aviso llega a los residentes cuando avisa quien
-//      puede, y no sale nada cuando avisa quien no puede.
+//      puede, y no sale nada cuando avisa quien no puede;
+//   5) la llamada real de la app, con la sesión de un admin y con la de un residente, en el
+//      escenario de producción (las cuatro claves en el entorno y Auth rechazando el token de un
+//      usuario cuando el cliente lleva la clave secreta nueva): con la lógica que se desplegó el
+//      4-dic-2026 da el mismo 401 y los mismos mensajes que se vieron en el navegador; con la de
+//      ahora, el aviso sale.
 // Datos sintéticos (ZZZ): ningún usuario, proyecto, correo ni clave es real.
 //
 //   node avisos-app.test.js
 'use strict';
 const vm = require('vm');
 const { RUTA_INDEX, leer, scriptPrincipal, extraerFuncion, fuenteSiExiste, crearSb, prueba, resumen, assert } = require('./lib/arnes');
-const { ID, TOKEN, CLAVE_PUBLICA, URL_BASE, fixture, montarFuncion } = require('./lib/avisos');
+const { ID, TOKEN, CLAVE_PUBLICA, CLAVE_ANTIGUA, CLAVE_NUEVA, URL_BASE, fixture, montarFuncion, comoEl4Dic } = require('./lib/avisos');
 
 const src = scriptPrincipal(leer(RUTA_INDEX));
 const FUENTE_EMAIL = extraerFuncion(src, 'notificarPorEmail');
@@ -174,6 +179,69 @@ const ordenadas = o => Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k
       await c.ctx.notificarPorEmail('observacion', 'ZZZ', 'ZZZ', 1);
       igual(fn3.estado.correos.length, 0, usuario + ': ningún correo');
       igual(c.errores, ['Error notificando por email: No autorizado: no puedes enviar avisos de este proyecto'], usuario + ': consola de la app');
+    }
+  });
+
+  await prueba('lo que falló el 4-dic, con la llamada REAL de la app y la sesión de un admin y de un residente: con la lógica de aquel día, 401 y los mismos mensajes; con la de ahora, el aviso sale', async () => {
+    // Lo que hace la app al crear una observación: las dos envolturas, cada una contra su función.
+    // `opciones` es el escenario (y, si acaso, la lógica del 4-dic) con el que se montan las dos.
+    const avisar = async (usuario, opciones) => {
+      const fx = fixture();
+      const push = montarFuncion('enviar-push', { fx, ...opciones }), correo = montarFuncion('notificar-observacion', { fx, ...opciones });
+      const respuestas = [];
+      const a = app({ usuario, fx, fetch: async (url, o) => {
+        const r = await (String(url).endsWith('/functions/v1/enviar-push') ? push : correo).responder(url, o);
+        respuestas.push({ estado: r.status, cuerpo: await r.clone().json() });
+        return r;
+      } });
+      await a.ctx.notificarPorEmail('observacion', 'ZZZ Prueba bloque 2', 'ZZZ detalle', 5);
+      await a.ctx.notificarPorPush('observacion', 'Nueva observación: ZZZ Prueba bloque 2', 'ZZZ detalle');
+      return { a, push, correo, respuestas,
+        correos: correo.estado.correos.map(c => c.cuerpo.to.replace('@zzz.test', '')),
+        pushes: push.estado.pushes.map(p => p.endpoint.replace('https://push.zzz.test/', '')) };
+    };
+    // Producción: las cuatro claves en el entorno (es el entorno por defecto del arnés) y Auth
+    // rechaza el token de un usuario cuando quien pregunta lleva la clave secreta nueva.
+    const PRODUCCION = { sesionConClaveSecreta: 'rechaza' };
+    const ESPERADO = { admin: { correos: ['res1', 'res2'], pushes: ['res1', 'res2-a', 'res2-b'] }, res1: { correos: ['res2'], pushes: ['res2-a', 'res2-b'] } };
+
+    for(const usuario of ['admin', 'res1']){
+      // 1) La lógica del 4-dic: la app manda lo correcto (clave pública en apikey y el token de la sesión)…
+      const antes = await avisar(usuario, { ...PRODUCCION, alterar: comoEl4Dic });
+      igual(antes.a.enviadas.map(e => e.cabeceras.apikey + ' / ' + e.cabeceras.Authorization), [CLAVE_PUBLICA + ' / Bearer ' + TOKEN[usuario], CLAVE_PUBLICA + ' / Bearer ' + TOKEN[usuario]], usuario + ', 4-dic: cabeceras que mandó la app');
+      // …y las dos funciones responden 401, con los mismos mensajes que se vieron en la consola del navegador
+      igual(antes.respuestas.map(r => r.estado + ' ' + r.cuerpo.error), ['401 No autorizado', '401 No autorizado'], usuario + ', 4-dic: respuestas');
+      igual(antes.a.errores, ['Error notificando por email: No autorizado', 'Error notificando por push: No autorizado'], usuario + ', 4-dic: consola de la app');
+      igual([antes.correos, antes.pushes], [[], []], usuario + ', 4-dic: no salió ningún correo ni push');
+      // El porqué: aquella lógica preguntó a Auth por la sesión una sola vez, y con la clave secreta nueva
+      igual([antes.correo.estado.getUser, antes.push.estado.getUser], [[{ token: TOKEN[usuario], conClave: CLAVE_NUEVA }], [{ token: TOKEN[usuario], conClave: CLAVE_NUEVA }]], usuario + ', 4-dic: con qué se preguntó por la sesión');
+
+      // 2) La lógica de ahora, en el mismo escenario y con la misma llamada: el aviso sale
+      const ahora = await avisar(usuario, PRODUCCION);
+      igual(ahora.respuestas.map(r => r.estado + ' ' + r.cuerpo.ok), ['200 true', '200 true'], usuario + ', ahora: respuestas');
+      igual(ahora.a.errores, [], usuario + ', ahora: la app no anota ningún error');
+      igual([ahora.correos, ahora.pushes], [ESPERADO[usuario].correos, ESPERADO[usuario].pushes], usuario + ', ahora: quién recibe el correo y el push');
+      // La sesión se pregunta a Auth con las mismas dos cabeceras que mandó la app
+      igual([ahora.correo.estado.getUser[0], ahora.push.estado.getUser[0]], [{ token: TOKEN[usuario], conClave: CLAVE_PUBLICA }, { token: TOKEN[usuario], conClave: CLAVE_PUBLICA }], usuario + ', ahora: con qué se pregunta por la sesión');
+      // y las tablas se leen con la clave de servicio de siempre, nunca con la pública
+      igual([...new Set(ahora.push.estado.lecturas.concat(ahora.correo.estado.lecturas).map(l => l.conClave))], [CLAVE_ANTIGUA], usuario + ', ahora: clave de las lecturas');
+    }
+    // Solo el admin global recibe el diagnóstico temporal, que dice lo que pasa con cada clave sin ningún valor
+    const admin = await avisar('admin', PRODUCCION), residente = await avisar('res1', PRODUCCION);
+    for(const r of admin.respuestas) igual(r.cuerpo.diagnostico_sesion, { validada_con: 'clave_publica', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok', sesion_con_clave_nueva: 'auth 401' }, 'admin: diagnóstico');
+    for(const r of residente.respuestas) assert(!('diagnostico_sesion' in r.cuerpo), 'el residente no recibe diagnóstico: ' + JSON.stringify(r.cuerpo));
+
+    // Por qué las pruebas del 3-dic no lo vieron: con un Auth que aceptara el token de un usuario
+    // junto a la clave secreta (lo que suponía el doble de entonces), la lógica del 4-dic funciona.
+    const supuesto = await avisar('admin', { sesionConClaveSecreta: 'acepta', alterar: comoEl4Dic });
+    igual([supuesto.respuestas.map(r => r.estado), supuesto.a.errores], [[200, 200], []], 'la lógica del 4-dic con el Auth que se suponía');
+    // La de ahora vale en los dos casos, y también cuando Supabase retire las claves antiguas
+    for(const [que, opciones] of [['Auth que acepta', { sesionConClaveSecreta: 'acepta' }], ['claves antiguas retiradas', { ...PRODUCCION, clavesValidas: [CLAVE_NUEVA] }],
+                                  ['entorno solo con las claves nuevas', { ...PRODUCCION, clavesValidas: [CLAVE_NUEVA], env: { SUPABASE_SERVICE_ROLE_KEY: undefined, SUPABASE_ANON_KEY: undefined } }]]){
+      for(const usuario of ['admin', 'res1']){
+        const r = await avisar(usuario, opciones);
+        igual([r.respuestas.map(x => x.estado), r.a.errores, r.correos, r.pushes], [[200, 200], [], ESPERADO[usuario].correos, ESPERADO[usuario].pushes], que + ', ' + usuario);
+      }
     }
   });
 
