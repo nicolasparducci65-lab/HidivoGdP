@@ -84,17 +84,15 @@ async function invocar(sb, { secreto = 'zzz-secreto', destinatarios } = {}){
   // Doble de public.resumen_cartera_cron_valido (la cabecera del cron se comprueba en la base):
   // el secreto «de Vault» de estas pruebas es zzz-secreto. La autorización se prueba aparte, en
   // resumen-cartera-autorizacion.test.js.
-  // Y de public.llamada_de_servicio: la clave de servicio de estas pruebas vale para el push.
   if(!sb.rpc) sb.rpc = async (nombre, args) => nombre === 'resumen_cartera_cron_valido'
     ? { data: args && args.p_candidato === 'zzz-secreto' ? 'ok' : 'no_coincide', error: null }
-    : nombre === 'llamada_de_servicio' ? { data: 'ok', error: null }
     : { data: null, error: { code: 'PGRST202', message: 'función no simulada' } };
   const ctx = {
     console: { ...console, error(){} },
     Response, URL,
     __sb: sb,
     Deno: {
-      env: { get: k => ({ ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: 'zzz-clave-de-servicio-de-prueba', RESUMEN_CARTERA_DESTINATARIOS: destinatarios })[k] },
+      env: { get: k => ({ ANTHROPIC_API_KEY: 'zzz-clave', SUPABASE_URL: 'https://zzz.test', SUPABASE_SERVICE_ROLE_KEY: 'zzz-servicio', SUPABASE_ANON_KEY: 'zzz-anon', RESUMEN_CARTERA_DESTINATARIOS: destinatarios })[k] },
       serve: h => { manejador = h; }
     },
     fetch: async (url, opciones) => {

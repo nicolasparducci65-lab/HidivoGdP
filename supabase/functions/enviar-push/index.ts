@@ -1,248 +1,87 @@
-// Edge Function: enviar-push
-//
-// Envía un aviso Web Push a usuarios de la app.
-//
-// Quién puede llamarla (se comprueba AQUÍ DENTRO; desplegar con --no-verify-jwt):
-//   · La app, con la sesión de un usuario que sea admin global, admin de la empresa gestora del
-//     proyecto, o fiscalizador o residente del proyecto. Los destinatarios los calcula la
-//     función: los residentes de ESE proyecto menos quien avisa. La lista `usuarioIds` que mande
-//     la app no cuenta.
-//   · Otra función (resumen-cartera), con la clave de servicio: destinatarios = `usuarioIds`.
-//   · Cualquier otra llamada: 401 o 403, sin leer ni enviar nada.
-//
-// Límites: título de 120 caracteres, cuerpo de 300, etiqueta de una lista cerrada y enlace solo a
-// pantallas de la app. La respuesta no lleva direcciones de suscripción.
-//
-// Requiere: SUPABASE_URL, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY y la clave de servicio que inyecta
-// Supabase (SUPABASE_SECRET_KEYS o, mientras exista, SUPABASE_SERVICE_ROLE_KEY), más la función
-// SQL public.llamada_de_servicio (migración 20261203). Ya no usa el secreto manual
-// SERVICE_ROLE_KEY ni lleva escrita la dirección del proyecto.
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
+import webpush from "https://esm.sh/web-push@3.6.7"
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-import webpush from 'https://esm.sh/web-push@3.6.7';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS'
-};
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
-
-// ── INICIO clave de servicio (bloque idéntico en resumen-cartera, enviar-push y notificar-observacion) ──
-// Supabase retira a principios de 2027 las claves antiguas (anon y service_role). La función
-// prueba primero la clave secreta nueva (SUPABASE_SECRET_KEYS: un JSON {nombre: clave}; se usa
-// «default») y después la antigua (SUPABASE_SERVICE_ROLE_KEY), y se queda con la primera que la
-// base reconoce como de servicio: la que puede ejecutar public.llamada_de_servicio() (migración
-// 20261203). No se compara ninguna cadena ni se mira el formato de la clave.
-const OPCIONES_CLIENTE = { auth: { persistSession: false, autoRefreshToken: false } };
-
-function clavesDeServicio(): { clave: string; origen: string }[] {
-  const lista: { clave: string; origen: string }[] = [];
-  try {
-    const nuevas = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || 'null');
-    const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
-    if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });
-  } catch (_e) { /* variable ausente o con otro formato: queda la antigua */ }
-  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
-  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
-  return lista;
-}
-
-// ¿Esta clave es de servicio? Se usa esa misma clave para llamar a public.llamada_de_servicio():
-// solo responde 'ok' si la API la acepta y la base la trata como service_role. Con la clave
-// pública de la app o con la sesión de un usuario la base responde «permission denied».
-async function esClaveDeServicio(clave: string): Promise<boolean> {
-  if (!clave || clave.length < 20 || clave.length > 2048) return false;
-  try {
-    const cliente = createClient(Deno.env.get('SUPABASE_URL')!, clave, OPCIONES_CLIENTE);
-    const { data, error } = await cliente.rpc('llamada_de_servicio');
-    return !error && data === 'ok';
-  } catch (_e) {
-    return false;
+serve(async (req) => {
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   }
-}
-
-// La clave de servicio de esta función y su cliente. Se recuerda cinco minutos: si la clave se
-// rota o se desactiva, la función vuelve a elegir sin esperar a que Supabase la reinicie.
-// deno-lint-ignore no-explicit-any
-let _servicio: { sb: any; clave: string; origen: string; caduca: number } | null = null;
-async function servicio() {
-  if (_servicio && Date.now() < _servicio.caduca) return _servicio;
-  _servicio = null;
-  for (const c of clavesDeServicio()) {
-    if (await esClaveDeServicio(c.clave)) {
-      _servicio = {
-        sb: createClient(Deno.env.get('SUPABASE_URL')!, c.clave, OPCIONES_CLIENTE),
-        clave: c.clave, origen: c.origen, caduca: Date.now() + 5 * 60 * 1000
-      };
-      return _servicio;
-    }
-  }
-  return null;
-}
-// ── FIN clave de servicio ──
-
-// ── INICIO quién llama (bloque idéntico en enviar-push y notificar-observacion) ──
-// Desplegar con --no-verify-jwt. La puerta de Supabase solo mira que venga ALGUNA clave, y deja
-// pasar a cualquiera que tenga la clave pública de la app: el control se hace aquí.
-//   · La app manda el token de la SESIÓN en Authorization (y la clave pública en apikey).
-//   · Otra función manda la clave de servicio en apikey (y también como Bearer).
-type Llamador = { tipo: 'servicio' } | { tipo: 'usuario'; userId: string } | { tipo: 'nadie'; motivo: string };
-
-// deno-lint-ignore no-explicit-any
-async function quienLlama(req: Request, sb: any): Promise<Llamador> {
-  const bearer = (req.headers.get('Authorization') || '').replace(/^Bearer(\s+|$)/i, '').trim();
-  const apikey = (req.headers.get('apikey') || '').trim();
-  if (!bearer && !apikey) return { tipo: 'nadie', motivo: 'sin_credenciales' };
-  // Sesión de usuario: un token con forma de JWT que no sea la misma clave que viene en apikey
-  if (bearer && bearer !== apikey && bearer.split('.').length === 3) {
-    try {
-      const { data, error } = await sb.auth.getUser(bearer);
-      if (!error && data?.user?.id) return { tipo: 'usuario', userId: data.user.id };
-    } catch (_e) { /* no es una sesión: se mira si es una clave de servicio */ }
-  }
-  // Clave de servicio: la de apikey y, si no lo es, la del Bearer
-  if (apikey && await esClaveDeServicio(apikey)) return { tipo: 'servicio' };
-  if (bearer && bearer !== apikey && await esClaveDeServicio(bearer)) return { tipo: 'servicio' };
-  return { tipo: 'nadie', motivo: 'credenciales_no_validas' };
-}
-
-// Roles de proyecto que tienen en la app las pantallas desde las que se avisa.
-const ROLES_QUE_AVISAN = ['fiscalizador', 'residente'];
-
-// ¿Puede esta persona disparar avisos de este proyecto? Admin global, admin de la empresa gestora
-// del proyecto (la misma regla que el resto de funciones) o miembro con uno de esos roles.
-// deno-lint-ignore no-explicit-any
-async function puedeAvisar(sb: any, userId: string, proyectoId: string): Promise<boolean> {
-  const { data: perfil, error: errPerfil } = await sb.from('perfiles').select('rol, empresa_id').eq('id', userId).maybeSingle();
-  if (errPerfil) throw new Error('No se pudo leer el perfil de quien avisa');
-  if (perfil?.rol === 'admin') return true;
-  if (perfil?.rol === 'admin_empresa' && perfil.empresa_id) {
-    const { data: proyecto } = await sb.from('proyectos').select('empresa_id').eq('id', proyectoId).maybeSingle();
-    if (proyecto?.empresa_id && proyecto.empresa_id === perfil.empresa_id) {
-      const { data: empresa } = await sb.from('empresas').select('es_gestora, activa').eq('id', perfil.empresa_id).maybeSingle();
-      if (empresa?.es_gestora === true && empresa?.activa === true) return true;
-    }
-  }
-  const { data: membresias, error: errMiembro } = await sb.from('proyecto_miembros').select('rol').eq('usuario_id', userId).eq('proyecto_id', proyectoId);
-  if (errMiembro) throw new Error('No se pudo leer la membresía de quien avisa');
-  return (membresias || []).some((m: { rol: string }) => ROLES_QUE_AVISAN.includes(m.rol));
-}
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-// Texto acotado: sin caracteres de control (los saltos de línea solo si se piden) y recortado a
-// `max` caracteres contando por puntos de código, para no partir un emoji.
-function texto(valor: unknown, max: number, conSaltos = false): string {
-  if (typeof valor !== 'string' && typeof valor !== 'number') return '';
-  const limpio = String(valor).replace(conSaltos ? /[\u0000-\u0009\u000B-\u001F\u007F]/g : /[\u0000-\u001F\u007F]/g, ' ').trim();
-  const puntos = Array.from(limpio);
-  return puntos.length > max ? puntos.slice(0, max - 1).join('') + '…' : limpio;
-}
-// ── FIN quién llama ──
-
-// Etiquetas que la app y resumen-cartera usan para agrupar avisos; cualquier otra se descarta.
-const ETIQUETAS = ['observacion', 'solicitud', 'planilla', 'libro', 'resumen_cartera'];
-const MAX_DESTINATARIOS = 500;
-
-// Un aviso solo puede llevar a pantallas de la app (el mismo filtro que aplica el service
-// worker). Aquí solo se aceptan rutas: cualquier dirección completa, de cualquier sitio, o una
-// ruta fuera de /HidivoGdP/ se cambia por la portada.
-const ORIGEN_DE_REFERENCIA = 'https://app.invalid';
-function rutaDeLaApp(url: unknown): string {
-  try {
-    const u = new URL(typeof url === 'string' && url ? url : '/HidivoGdP/', ORIGEN_DE_REFERENCIA);
-    if (u.origin === ORIGEN_DE_REFERENCIA && u.pathname.startsWith('/HidivoGdP/')) return u.pathname + u.search + u.hash;
-  } catch (_e) { /* dirección mal formada: a la portada */ }
-  return '/HidivoGdP/';
-}
-
-Deno.serve(async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
   try {
-    if (req.method !== 'POST') return json({ error: 'Método no permitido' }, 405);
+    const { usuarioIds, titulo, cuerpo, url, tag } = await req.json()
 
-    const s = await servicio();
-    if (!s) return json({ error: 'La función no tiene una clave de servicio válida' }, 500);
-    const sb = s.sb;
-
-    // ── Quién llama (antes de leer nada) ──
-    const quien = await quienLlama(req, sb);
-    if (quien.tipo === 'nadie') return json({ error: 'No autorizado', motivo: quien.motivo }, 401);
-
-    // deno-lint-ignore no-explicit-any
-    let pedido: any = null;
-    try { pedido = await req.json(); } catch (_e) { /* cuerpo vacío o que no es JSON */ }
-    if (!pedido || typeof pedido !== 'object' || Array.isArray(pedido)) return json({ error: 'El cuerpo debe ser un objeto JSON' }, 400);
-
-    const titulo = texto(pedido.titulo, 120);
-    const cuerpo = texto(pedido.cuerpo, 300);
-    const url = rutaDeLaApp(pedido.url);
-    const tag = ETIQUETAS.includes(pedido.tag) ? pedido.tag : undefined;
-
-    // ── Destinatarios ──
-    let usuarioIds: string[] = [];
-    if (quien.tipo === 'servicio') {
-      const lista: unknown[] = Array.isArray(pedido.usuarioIds) ? pedido.usuarioIds : [];
-      usuarioIds = [...new Set(lista.filter((id): id is string => typeof id === 'string' && UUID.test(id)))];
-      if (!usuarioIds.length || !titulo) return json({ error: 'usuarioIds (array) y titulo son obligatorios' }, 400);
-      if (usuarioIds.length > MAX_DESTINATARIOS) return json({ error: `Demasiados destinatarios (máximo ${MAX_DESTINATARIOS})` }, 400);
-    } else {
-      const proyectoId = typeof pedido.proyectoId === 'string' ? pedido.proyectoId.trim() : '';
-      if (!UUID.test(proyectoId) || !titulo) return json({ error: 'proyectoId y titulo son obligatorios' }, 400);
-      if (!(await puedeAvisar(sb, quien.userId, proyectoId))) {
-        return json({ error: 'No autorizado: no puedes enviar avisos de este proyecto', motivo: 'sin_permiso_en_el_proyecto' }, 403);
-      }
-      // Los residentes de ESE proyecto menos quien avisa: la lista que mande la app no cuenta
-      const { data: residentes, error: errRes } = await sb.from('proyecto_miembros')
-        .select('usuario_id').eq('proyecto_id', proyectoId).eq('rol', 'residente');
-      if (errRes) throw new Error('No se pudo leer los residentes del proyecto');
-      const ids: string[] = (residentes || []).map((m: { usuario_id: string }) => m.usuario_id);
-      usuarioIds = [...new Set(ids)].filter(id => id && id !== quien.userId);
-      if (!usuarioIds.length) return json({ ok: true, mensaje: 'Sin destinatarios', enviados: 0 });
+    if (!usuarioIds || !Array.isArray(usuarioIds) || !usuarioIds.length || !titulo) {
+      return new Response(JSON.stringify({ error: 'usuarioIds (array) y titulo son obligatorios' }), {
+        status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
     }
 
-    const VAPID_PUBLIC_KEY = Deno.env.get('VAPID_PUBLIC_KEY');
-    const VAPID_PRIVATE_KEY = Deno.env.get('VAPID_PRIVATE_KEY');
-    if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return json({ error: 'Claves VAPID no configuradas' }, 500);
-    webpush.setVapidDetails('mailto:notificaciones@hidivo.com', VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+    const supabase = createClient(
+      'https://kpswaoqxaxvhrgxntkcq.supabase.co',
+      Deno.env.get('SERVICE_ROLE_KEY')
+    )
 
-    const { data: subs, error: errSubs } = await sb.from('push_subscripciones')
-      .select('endpoint, p256dh, auth').in('usuario_id', usuarioIds);
-    if (errSubs) throw new Error('No se pudo leer las suscripciones');
-    if (!subs || !subs.length) return json({ ok: true, mensaje: 'Sin suscripciones activas para estos usuarios', enviados: 0 });
+    const VAPID_PUBLIC_KEY = Deno.env.get('VAPID_PUBLIC_KEY')
+    const VAPID_PRIVATE_KEY = Deno.env.get('VAPID_PRIVATE_KEY')
 
-    const payload = JSON.stringify({ titulo, cuerpo, url, tag });
+    if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
+      return new Response(JSON.stringify({ error: 'Claves VAPID no configuradas' }), {
+        status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
 
-    let enviados = 0;
-    const errores: string[] = [];
-    const endpointsInvalidos: string[] = [];
+    webpush.setVapidDetails('mailto:notificaciones@hidivo.com', VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY)
+
+    const { data: subs, error: errSubs } = await supabase
+      .from('push_subscripciones')
+      .select('*')
+      .in('usuario_id', usuarioIds)
+
+    if (errSubs) throw errSubs
+    if (!subs || !subs.length) {
+      return new Response(JSON.stringify({ ok: true, mensaje: 'Sin suscripciones activas para estos usuarios', enviados: 0 }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      })
+    }
+
+    const payload = JSON.stringify({ titulo, cuerpo: cuerpo || '', url: url || '/HidivoGdP/', tag: tag || undefined })
+
+    let enviados = 0
+    const errores = []
+    const endpointsInvalidos = []
 
     for (const sub of subs) {
+      const pushSubscription = {
+        endpoint: sub.endpoint,
+        keys: { p256dh: sub.p256dh, auth: sub.auth }
+      }
       try {
-        await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload);
-        enviados++;
+        await webpush.sendNotification(pushSubscription, payload)
+        enviados++
       } catch (err) {
-        const codigo = (err as { statusCode?: number }).statusCode;
-        // 410/404 = la suscripción ya no es válida (el usuario desinstaló, revocó el permiso, etc.)
-        if (codigo === 410 || codigo === 404) endpointsInvalidos.push(sub.endpoint);
-        else errores.push(codigo ? `HTTP ${codigo}` : 'sin respuesta del servicio de push');
+        // 410/404 = la suscripción ya no es válida (el usuario desinstaló, revocó permiso, etc.)
+        if (err.statusCode === 410 || err.statusCode === 404) {
+          endpointsInvalidos.push(sub.endpoint)
+        } else {
+          errores.push({ endpoint: sub.endpoint, error: err.message })
+        }
       }
     }
 
     // Limpiar suscripciones muertas para no reintentarlas en el futuro
     if (endpointsInvalidos.length) {
-      await sb.from('push_subscripciones').delete().in('endpoint', endpointsInvalidos);
+      await supabase.from('push_subscripciones').delete().in('endpoint', endpointsInvalidos)
     }
 
-    // Sin direcciones de suscripción: de cada fallo solo sale el código
-    return json({ ok: true, enviados, total: subs.length, errores, limpiadas: endpointsInvalidos.length });
+    return new Response(JSON.stringify({ ok: true, enviados, total: subs.length, errores, limpiadas: endpointsInvalidos.length }), {
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    })
 
   } catch (err) {
-    console.error('enviar-push:', (err as Error).message);
-    return json({ error: String((err as Error).message || 'Error interno').slice(0, 200) }, 500);
+    return new Response(JSON.stringify({ error: err.message }), {
+      status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    })
   }
-});
+})
