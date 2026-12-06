@@ -3,8 +3,12 @@ Gestion de Proyectos de Obra
 
 PWA en vanilla JS sin build: `index.html` (monolítico) + `styles.css` + `constantes.js` +
 `service-worker.js`; backend Supabase (Auth, Postgres con RLS, Storage, Edge Functions en
-`supabase/functions`); deploy a GitHub Pages desde `master`. **En cada deploy se incrementa
-`CACHE_NAME` en `service-worker.js`.**
+`supabase/functions`); deploy a GitHub Pages desde `master`. **En cada deploy se incrementan a la
+vez, con el mismo número, `CACHE_NAME` en `service-worker.js` y `VERSION_APP` en `index.html`**
+(lo comprueba `tests/version-app.test.js`). Cada página abierta pregunta cada 15 minutos si hay
+publicada una versión más nueva que la suya y, si la hay, lo avisa con un botón para recargar: una
+píldora en la barra superior dentro de la app y una tarjeta en la pantalla de entrada. «Recargar»
+espera a que termine de subirse lo que esté sincronizando la cola sin señal.
 
 ## Módulo Recorridos 360 (`js/recorridos360.js`, `css/recorridos360.css`)
 

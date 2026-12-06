@@ -17,6 +17,20 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <link rel="stylesheet" href="styles.css"/>
+<style>
+/* Aviso de versión nueva en la barra superior (píldora #avisoVersionBarra). Va aquí y no en
+   styles.css para que no dependa de una hoja de estilos vieja en la caché del navegador. En
+   pantallas angostas solo dice «Recargar», se pinta justo después de las flechas (así queda
+   dentro de la pantalla aunque la fila de acciones ensanche la barra) y, mientras esté a la
+   vista, el título de la página se acorta con puntos suspensivos en lugar de mandarla a otra fila. */
+#avisoVersionBarra:disabled{opacity:.75;cursor:default}
+@media(max-width:768px){
+  #avisoVersionBarra .aviso-version-largo{display:none}
+  .topbar > .btn-hamburguesa,.topbar > .btn-nav{order:-2}
+  #avisoVersionBarra{order:-1}
+  .topbar.con-aviso-version .topbar-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+}
+</style>
 </head>
 <body>
 
@@ -62,6 +76,20 @@
       ¿No tienes cuenta? Solicita acceso al administrador de HIDIVO.
     </div>
     <div class="auth-footer">Al ingresar aceptas los términos de uso de HIDIVO</div>
+  </div>
+  <!-- AVISO DE VERSIÓN NUEVA, tarjeta de la pantalla de entrada (ver pintarAvisoVersion). Vive dentro
+       de esta pantalla: dentro de la app el aviso es la píldora de la barra superior. -->
+  <div id="avisoVersion" role="status" style="display:none;position:fixed;right:12px;bottom:12px;
+    max-width:min(400px,calc(100vw - 24px));box-sizing:border-box;background:#323338;color:#fff;
+    padding:12px 10px 12px 14px;border-radius:12px;z-index:10;align-items:center;gap:10px;
+    box-shadow:0 8px 28px rgba(0,0,0,.3)">
+    <span style="font-size:22px">🔄</span>
+    <div style="flex:1;min-width:0">
+      <div style="font-weight:600;font-size:13px">Hay una versión nueva de HIDIVO</div>
+      <div id="avisoVersionDetalle" style="font-size:11px;opacity:.85;margin-top:2px"></div>
+    </div>
+    <button type="button" onclick="recargarParaActualizar(this)" style="background:#fff;color:#323338;border:none;border-radius:8px;padding:7px 14px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap">Recargar</button>
+    <button type="button" onclick="posponerAvisoVersion()" title="Más tarde" aria-label="Más tarde" style="background:none;border:none;color:#fff;font-size:20px;cursor:pointer;padding:4px">✕</button>
   </div>
 </div>
 
@@ -309,6 +337,10 @@
         <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
       </button>
       <div class="topbar-title" id="topbarTitle">Dashboard</div>
+      <!-- AVISO DE VERSIÓN NUEVA, píldora de la barra superior (ver pintarAvisoVersion). Va en el flujo
+           de la página, sin posición ni z-index propios: cualquier modal o visor abierto la tapa y no
+           se puede pulsar. Queda fuera de topbar-actions para no ensanchar esa fila en el móvil. -->
+      <button type="button" id="avisoVersionBarra" onclick="recargarParaActualizar(this)" style="display:none;align-items:center;gap:4px;flex-shrink:0;font-family:inherit;font-size:12px;font-weight:700;border:none;border-radius:14px;padding:5px 12px;background:#323338;color:#fff;cursor:pointer;white-space:nowrap">🔄 <span class="aviso-version-largo">Versión nueva · </span><span data-etiqueta>Recargar</span></button>
       <div class="topbar-actions">
         <div id="offlineIndicador" onclick="sincronizarRegistrosOffline()" title="Registros de campo pendientes de sincronizar — toca para reintentar"
           style="display:none;align-items:center;gap:4px;font-size:12px;font-weight:700;border-radius:14px;padding:5px 12px;cursor:pointer;white-space:nowrap"></div>
@@ -2859,21 +2891,210 @@ function toggleMenuUsuario(ev){
   if(ev) ev.stopPropagation();
   const menu = document.getElementById('menuUsuario');
   menu.style.display = menu.style.display==='none' ? 'block' : 'none';
-  if(menu.style.display !== 'none') mostrarVersionApp();
+  if(menu.style.display !== 'none'){ mostrarVersionApp(); comprobarVersionNueva(true); }
 }
-// Versión que tiene cargada ESTE dispositivo: la del service worker (el número de su caché,
-// hidivo-vNN). Se lee cada vez que se abre el menú de la cuenta, para poder comprobar en un
-// teléfono que ya tomó una publicación. Sin caché (o sin acceso a ella) no se muestra nada.
-async function mostrarVersionApp(){
-  const el = document.getElementById('versionApp');
-  if(!el) return;
-  let texto = '';
+// ── Versión de la app y aviso de versión nueva ──
+// VERSION_APP es la versión de ESTA página: la que se cargó en esta pestaña, que sigue en memoria
+// aunque después se publique otra. Tiene que ser el mismo número que CACHE_NAME en
+// service-worker.js (lo exige tests/version-app.test.js): los dos se suben juntos en cada
+// publicación. El número de la caché del service worker no sirve para saber qué ejecuta la
+// pestaña, porque puede ir por delante de la página. Una pestaña abierta desde antes de una
+// publicación sigue ejecutando el código viejo: el 4-dic-2026 una que seguía con la v66, con la
+// v67 ya publicada, mandó sus avisos sin sesión.
+const VERSION_APP = 68;
+const VERSION_CADA_MS = 15 * 60 * 1000;     // cada cuánto se pregunta si hay una versión nueva
+const VERSION_SEPARACION_MS = 60 * 1000;    // nunca más seguido que esto, salvo que se fuerce
+const VERSION_ESPERA_RECARGA_MS = 8000;     // lo más que «Recargar» espera a la red antes de recargar
+const VERSION_ESPERA_SYNC_MS = 2 * 60 * 1000;  // lo más que «Recargar» espera a que acabe de subirse un ítem de la cola sin señal
+// publicada: la versión más nueva que se ha visto, o null · ultimaVez: cuándo se preguntó ·
+// enCurso: la comprobación en marcha · timerAplazada: la comprobación que llegó demasiado pronto y
+// espera a que se cumpla la separación · pospuestoHasta: hasta cuándo se pidió no ver el aviso
+const _version = { publicada: null, ultimaVez: 0, enCurso: null, timerAplazada: null, pospuestoHasta: 0, timer: null, timerPospuesto: null, recargando: false };
+
+// Número de versión que lleva un service-worker.js en su CACHE_NAME, o null si no se entiende.
+function versionDeServiceWorker(texto){
+  const m = /^const CACHE_NAME = 'hidivo-v(\d{1,6})';/m.exec(String(texto || ''));
+  return m ? Number(m[1]) : null;
+}
+
+// Versión publicada ahora mismo: la del service-worker.js del servidor, pedido sin la caché del
+// navegador. Sin red, o con una respuesta que no se entiende, null. Nunca lanza.
+async function leerVersionPublicada(){
+  if(typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  try{
+    const resp = await fetch('/HidivoGdP/service-worker.js', { cache: 'no-store' });
+    if(!resp.ok) return null;
+    return versionDeServiceWorker(await resp.text());
+  }catch(e){ return null; }
+}
+
+// Versión de la caché del service worker de este navegador (hidivo-vNN; si conviven dos durante
+// una actualización, la mayor), o null. Si es mayor que la de la página, el service worker ya se
+// actualizó y esta pestaña se quedó atrás. Sirve también sin red.
+async function leerVersionDeLaCache(){
   try{
     const nombres = (typeof caches !== 'undefined') ? await caches.keys() : [];
-    const versiones = nombres.map(n => /^hidivo-v(\d+)$/.exec(n)).filter(Boolean).map(m => Number(m[1]));
-    if(versiones.length) texto = 'Versión v' + Math.max(...versiones);
-  }catch(e){ /* sin acceso a la caché */ }
-  el.textContent = texto;
+    const versiones = (nombres || []).map(n => /^hidivo-v(\d+)$/.exec(n)).filter(Boolean).map(m => Number(m[1]));
+    return versiones.length ? Math.max(...versiones) : null;
+  }catch(e){ return null; }
+}
+
+// ¿Hay publicada una versión más nueva que la de esta página? Mira el servidor y la caché del
+// service worker y se queda con la mayor. Lo que ya se vio no se olvida: el aviso sigue hasta que
+// se recargue. `forzar` salta la separación mínima entre comprobaciones. Sin forzar, una llamada
+// que llega demasiado pronto no se pierde: queda aplazada (una sola) hasta que se cumpla la
+// separación; si no, volver a la pestaña justo después de otra comprobación dejaría el aviso sin
+// salir hasta el siguiente intervalo. Dos llamadas a la vez comparten la misma. Devuelve (en una
+// promesa) la versión más nueva vista, o null.
+function comprobarVersionNueva(forzar){
+  if(_version.enCurso) return _version.enCurso;
+  const ahora = Date.now();
+  const falta = _version.ultimaVez + VERSION_SEPARACION_MS - ahora;
+  if(!forzar && falta > 0){
+    if(!_version.timerAplazada){
+      _version.timerAplazada = setTimeout(() => {
+        _version.timerAplazada = null;
+        if(document.visibilityState !== 'hidden') comprobarVersionNueva();
+      }, falta);
+    }
+    return Promise.resolve(_version.publicada);
+  }
+  // Esta comprobación ya cubre la que hubiera aplazada
+  if(_version.timerAplazada){ clearTimeout(_version.timerAplazada); _version.timerAplazada = null; }
+  _version.ultimaVez = ahora;
+  _version.enCurso = (async () => {
+    try{
+      const vistas = await Promise.all([leerVersionPublicada(), leerVersionDeLaCache()]);
+      for(const v of vistas){
+        if(Number.isInteger(v) && v > VERSION_APP && v > (_version.publicada || 0)) _version.publicada = v;
+      }
+    }finally{
+      _version.enCurso = null;
+    }
+    pintarAvisoVersion();
+    mostrarVersionApp();
+    return _version.publicada;
+  })();
+  return _version.enCurso;
+}
+
+// Enseña u oculta el aviso de versión nueva según lo que se sabe. Son dos piezas, y cada una vive
+// dentro de su pantalla, así que solo se ve la que toca sin tener que avisar aquí de cada cambio
+// de pantalla:
+//  · Dentro de la app (#appScreen): la píldora de la barra superior, junto a la de sincronización.
+//    Está en el flujo de la página, sin z-index: cualquier modal o visor abierto la tapa. Se ve
+//    mientras haya una versión más nueva; no tapa nada, así que no tiene «✕».
+//  · En la pantalla de entrada (#authScreen): la tarjeta flotante, que «✕» esconde un rato.
+function pintarAvisoVersion(){
+  const hay = _version.publicada !== null;
+  const versiones = hay ? 'Tienes abierta la v' + VERSION_APP + ' y ya está publicada la v' + _version.publicada + '.' : '';
+  const barra = document.getElementById('avisoVersionBarra');
+  if(barra){
+    barra.style.display = hay ? 'inline-flex' : 'none';
+    barra.title = hay ? versiones + ' Pulsa para recargar.' : '';
+    if(barra.parentElement && barra.parentElement.classList) barra.parentElement.classList.toggle('con-aviso-version', hay);
+  }
+  const tarjeta = document.getElementById('avisoVersion');
+  if(tarjeta){
+    const visible = hay && Date.now() >= _version.pospuestoHasta;
+    if(visible){
+      const detalle = document.getElementById('avisoVersionDetalle');
+      if(detalle) detalle.textContent = versiones + ' Recarga antes de entrar.';
+    }
+    tarjeta.style.display = visible ? 'flex' : 'none';
+  }
+}
+
+// «✕» de la tarjeta de la pantalla de entrada: la esconde un rato (lo que tarda la siguiente
+// comprobación) y después vuelve sola. La píldora de la barra superior no se esconde.
+function posponerAvisoVersion(){
+  _version.pospuestoHasta = Date.now() + VERSION_CADA_MS;
+  if(_version.timerPospuesto) clearTimeout(_version.timerPospuesto);
+  _version.timerPospuesto = setTimeout(() => { _version.timerPospuesto = null; pintarAvisoVersion(); }, VERSION_CADA_MS + 1000);
+  pintarAvisoVersion();
+}
+
+// Espera a que termine la pasada de sincronización sin señal que esté en marcha, como mucho
+// `topeMs`. Con _paginaPorRecargar puesto, la pasada se detiene al acabar el ítem que está
+// subiendo. Devuelve true si terminó.
+async function esperarFinDeSincronizacion(topeMs){
+  const hasta = Date.now() + topeMs;
+  while(_sincronizandoOffline && Date.now() < hasta) await new Promise(listo => setTimeout(listo, 250));
+  return !_sincronizandoOffline;
+}
+
+// ¿Hay algún formulario (modal) abierto?
+function hayModalAbierto(){
+  return !!document.querySelector('.modal-overlay.show');
+}
+
+// «Recargar» del aviso: lo llaman la píldora de la barra superior y la tarjeta de la pantalla de
+// entrada.
+//  · Si en ese momento se está subiendo algo de la cola sin señal, espera a que ese ítem termine
+//    (la sincronización ya no empieza el siguiente) y entonces recarga: recargar a mitad de un
+//    ítem lo subiría dos veces. Mientras tanto el botón dice «Sincronizando…» y no admite otro clic.
+//  · Si hay cosas en la cola pero no se está subiendo nada (sin red, o la pasada no ha arrancado),
+//    recarga enseguida: la cola vive en IndexedDB y sigue ahí al volver.
+//  · Si la espera pasa de VERSION_ESPERA_SYNC_MS, o entretanto se abrió un formulario, NO recarga:
+//    el botón vuelve a quedar como estaba, se dice por qué y la sincronización sigue su curso.
+// Antes de recargar pide de nuevo a la red la página y sus archivos propios (scripts y hojas de
+// estilo), para que la recarga no mezcle la página nueva con archivos viejos de la caché del
+// navegador. Si la red no responde en VERSION_ESPERA_RECARGA_MS, recarga igual.
+async function recargarParaActualizar(boton){
+  if(_version.recargando) return;
+  _version.recargando = true;
+  // En la píldora el texto que cambia es su etiqueta; en la tarjeta, el propio botón
+  const etiqueta = (boton && typeof boton.querySelector === 'function' && boton.querySelector('[data-etiqueta]')) || boton;
+  const textoInicial = etiqueta ? etiqueta.textContent : '';
+  const poner = (texto, bloqueado) => { if(boton) boton.disabled = bloqueado; if(etiqueta) etiqueta.textContent = texto; };
+  // Desde aquí la sincronización sin señal no empieza otra pasada ni otro ítem
+  _paginaPorRecargar = true;
+  if(_sincronizandoOffline){
+    poner('Sincronizando…', true);
+    const termino = await esperarFinDeSincronizacion(VERSION_ESPERA_SYNC_MS);
+    const motivo = !termino ? 'la sincronización todavía no termina. Pulsa «Recargar» cuando acabe.'
+      : (hayModalAbierto() ? 'abriste un formulario mientras esperaba. Pulsa «Recargar» cuando termines.' : '');
+    if(motivo){
+      _paginaPorRecargar = false;
+      _version.recargando = false;
+      poner(textoInicial, false);
+      toast('No recargué: ' + motivo, 'error');
+      sincronizarRegistrosOffline();   // que siga con lo que haya quedado en la cola
+      return;
+    }
+  }
+  poner('Recargando…', true);
+  try{
+    const propios = [...document.querySelectorAll('script[src], link[rel="stylesheet"][href]')]
+      .map(n => n.src || n.href).filter(u => typeof u === 'string' && u.startsWith(location.origin + '/'));
+    const urls = [...new Set([location.pathname + location.search, ...propios])];
+    await Promise.race([
+      Promise.all(urls.map(u => fetch(u, { cache: 'reload' }).catch(() => null))),
+      new Promise(listo => setTimeout(listo, VERSION_ESPERA_RECARGA_MS))
+    ]);
+  }catch(e){ /* se recarga igual */ }
+  location.reload();
+}
+
+// «Versión vNN» en el menú de la cuenta: la de ESTA página. Si ya se sabe que hay publicada una
+// más nueva, lo dice. (Abrir el menú fuerza además una comprobación.)
+function mostrarVersionApp(){
+  const el = document.getElementById('versionApp');
+  if(!el) return;
+  el.textContent = 'Versión v' + VERSION_APP + (_version.publicada !== null ? ' · ya está publicada la v' + _version.publicada + ': recarga' : '');
+}
+
+// Arranca el aviso de versión nueva, una sola vez por página. No depende de la sesión: sigue
+// igual en la pantalla de entrada y al cerrar sesión. Pregunta al cargar, cada VERSION_CADA_MS
+// (si la pestaña está a la vista), al volver a la pestaña, al recuperar la red y cuando cambia el
+// service worker que controla la página.
+function iniciarAvisoDeVersion(){
+  if(_version.timer) return;
+  _version.timer = setInterval(() => { if(document.visibilityState !== 'hidden') comprobarVersionNueva(); }, VERSION_CADA_MS);
+  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') comprobarVersionNueva(); });
+  window.addEventListener('online', () => comprobarVersionNueva());
+  if(typeof navigator !== 'undefined' && 'serviceWorker' in navigator) navigator.serviceWorker.addEventListener('controllerchange', () => comprobarVersionNueva(true));
+  comprobarVersionNueva(true);
 }
 function cerrarMenuUsuario(){
   const menu = document.getElementById('menuUsuario');
@@ -6953,6 +7174,10 @@ async function guardarSolicitudOffline(titulo, tipoSol, descripcion){
 }
 
 let _sincronizandoOffline = false;
+// La página va a recargarse (ver recargarParaActualizar). Mientras esté puesto, la sincronización
+// no empieza otra pasada ni otro ítem: un ítem solo sale de la cola cuando termina de subir
+// entero, y recargar a mitad lo subiría dos veces.
+let _paginaPorRecargar = false;
 // Ítems de la cola cuyo registro y cantidades YA están en el servidor pero siguen en
 // IndexedDB mientras suben sus fotos: la referencia del Libro no debe sumarlos otra vez.
 // En memoria a propósito: al recargar la página el ítem vuelve a contarse como pendiente,
@@ -6960,7 +7185,7 @@ let _sincronizandoOffline = false;
 window._offlineYaEnServidor = new Set();
 
 async function sincronizarRegistrosOffline(){
-  if(_sincronizandoOffline || !navigator.onLine) return;
+  if(_sincronizandoOffline || !navigator.onLine || _paginaPorRecargar) return;
   // El guard se toma ANTES del primer await: dos disparos casi simultáneos
   // (evento online + programación desde Recorridos 360) no deben correr a la vez.
   _sincronizandoOffline = true;
@@ -6978,6 +7203,7 @@ async function sincronizarRegistrosOffline(){
   const prioridad = i => i.tipo==='punto360' ? 2 : (i.tipo==='punto360_limpieza' ? 1 : 0);
   pendientes.sort((a,b)=>(prioridad(a)-prioridad(b)) || a.creadoOffline.localeCompare(b.creadoOffline));
   for(const item of pendientes){
+    if(_paginaPorRecargar) break;   // la página va a recargarse: lo que falta se queda en la cola
     try{
       const tipoItem = item.tipo || 'libro';
       if(tipoItem === 'observacion'){ await subirObservacionOffline(item, adjuntosFallidos); await idbBorrar(item.idLocal); ok++; continue; }
@@ -17729,6 +17955,9 @@ if('serviceWorker' in navigator){
       .catch(err => console.log('SW error:', err));
   });
 }
+
+// ── PWA: aviso de versión nueva ──
+window.addEventListener('load', iniciarAvisoDeVersion);
 
 // ── PWA: Banner de instalación ──
 let deferredPrompt = null;

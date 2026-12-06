@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hidivo-v67';
+const CACHE_NAME = 'hidivo-v68';
 const ASSETS = [
   '/HidivoGdP/',
   '/HidivoGdP/index.html',
