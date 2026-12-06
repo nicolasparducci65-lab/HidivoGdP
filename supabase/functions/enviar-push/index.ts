@@ -12,10 +12,10 @@
 //
 // La sesión se valida preguntando a Auth con la clave PÚBLICA (la que manda la app en apikey o la
 // del entorno) y el token del usuario, igual que hace la propia app; no depende de la clave de
-// servicio. El 401 dice el motivo (sin_credenciales, clave_no_valida o sesion_no_valida, este
-// último con lo que respondió Auth) y nunca un valor. TEMPORAL: las respuestas a un admin global
-// llevan `diagnostico_sesion` (ver diagnosticoSesion), hasta confirmar la causa del fallo del
-// 4-dic-2026.
+// servicio. El 401 dice el motivo y nunca un valor: sin_credenciales, app_desactualizada (en
+// Authorization viene la clave pública y no hay sesión: una página anterior a la v67),
+// sesion_no_valida (con lo que respondió Auth) o clave_no_valida. TEMPORAL, para el canario: las
+// respuestas a un admin global llevan `diagnostico_sesion` (ver diagnosticoSesion).
 //
 // Límites: título de 120 caracteres, cuerpo de 300, etiqueta de una lista cerrada y enlace solo a
 // pantallas de la app. La respuesta no lleva direcciones de suscripción.
@@ -98,6 +98,8 @@ async function servicio() {
 // pasar a cualquiera que tenga la clave pública de la app: el control se hace aquí.
 //   · La app manda el token de la SESIÓN en Authorization y la clave pública en apikey.
 //   · Otra función manda la clave de servicio en apikey (y también como Bearer).
+//   · Una página anterior a la v67 manda la clave pública en Authorization y ninguna sesión: no
+//     entra, y el 401 se lo dice (app_desactualizada).
 type Llamador =
   | { tipo: 'servicio' }
   | { tipo: 'usuario'; userId: string; validadaCon: string }
@@ -118,6 +120,13 @@ function clavesPublicas(apikey: string): string[] {
   return [...new Set(lista)];
 }
 
+// ¿Es una clave PÚBLICA de la app, la que va escrita en index.html? Lo es si tiene el prefijo de
+// las claves publicables de Supabase o si es una de las públicas del entorno (la nueva o la
+// anónima antigua). Solo sirve para poner nombre a un rechazo: no da ni quita acceso.
+function esClavePublica(valor: string): boolean {
+  return !!valor && (valor.startsWith('sb_publishable_') || clavesPublicas('').includes(valor));
+}
+
 // Lo que responde Auth cuando se le pregunta de quién es un token, con el cliente que se le pase:
 // el id del usuario, o el estado y el código del rechazo (nunca un valor).
 // deno-lint-ignore no-explicit-any
@@ -134,8 +143,9 @@ async function preguntarASesion(cliente: any, token: string): Promise<{ userId: 
 // ¿De quién es esta sesión? Se pregunta a Auth igual que lo hace la propia app: con la clave
 // PÚBLICA en apikey y el token del usuario en Authorization, que es la única combinación que
 // Supabase documenta. El cliente de servicio queda como último recurso: con una clave secreta
-// nueva en apikey Supabase no dice qué hace con el token de un usuario, y el 4-dic-2026 la
-// versión que validaba la sesión solo con el cliente de servicio respondió 401 en producción.
+// nueva en apikey Supabase no dice qué hace con el token de un usuario, y ese camino no se ha
+// probado nunca en producción (el 4-dic-2026 las funciones solo recibieron llamadas de una página
+// anterior a la v67, que no mandaba sesión).
 // deno-lint-ignore no-explicit-any
 async function usuarioDeLaSesion(token: string, apikey: string, sb: any): Promise<{ userId: string | null; validadaCon: string; detalle: string }> {
   let detalle = '';
@@ -168,16 +178,27 @@ async function quienLlama(req: Request, sb: any): Promise<Llamador> {
   // Clave de servicio: la de apikey y, si no lo es, la del Bearer
   if (apikey && await esClaveDeServicio(apikey)) return { tipo: 'servicio' };
   if (bearer && bearer !== apikey && await esClaveDeServicio(bearer)) return { tipo: 'servicio' };
-  // El motivo distingue un token de sesión que Auth no dio por bueno (con lo que respondió Auth)
-  // de una clave que no es de servicio (por ejemplo, la app anterior a la v67, que mandaba la
-  // clave pública como Bearer).
+  // Nadie que pueda entrar. El motivo dice por qué, de lo más concreto a lo más general:
+  //   · app_desactualizada: en Authorization viene la clave pública y no hay sesión. Es lo que
+  //     manda una página anterior a la v67, y lo que recibieron las funciones el 4-dic-2026.
+  //   · sesion_no_valida: un token de sesión que Auth no dio por bueno (con lo que respondió Auth).
+  //   · clave_no_valida: cualquier otra cosa.
+  if (esClavePublica(bearer)) return { tipo: 'nadie', motivo: 'app_desactualizada' };
   return pareceSesion ? { tipo: 'nadie', motivo: 'sesion_no_valida', detalle } : { tipo: 'nadie', motivo: 'clave_no_valida' };
 }
 
-// TEMPORAL: para confirmar por qué falló el bloque 2 el 4-dic-2026. Dice, SIN ningún
-// valor, con qué se validó la sesión, qué clave de servicio usa la función y qué responde Auth
-// cuando se le pregunta por esa misma sesión con cada clave de servicio del entorno (la antigua y
-// la nueva). Solo se calcula cuando avisa un admin global. Se quita cuando se sepa.
+// Texto del 401. Una página anterior a la v67 solo escribe en su consola el campo `error`: por
+// eso el rechazo a una app desactualizada lo dice ahí mismo, además de en `motivo`.
+function textoDelRechazo(motivo: string): string {
+  return motivo === 'app_desactualizada'
+    ? 'App desactualizada: esta página de HIDIVO es de una versión anterior y no manda tu sesión. Recárgala para que salgan los avisos.'
+    : 'No autorizado';
+}
+
+// TEMPORAL, para el canario: dice, SIN ningún valor, con qué se validó la sesión, qué clave de
+// servicio usa la función y qué responde Auth cuando se le pregunta por esa misma sesión con cada
+// clave de servicio del entorno (la antigua y la nueva), que es lo que Supabase no documenta.
+// Solo se calcula cuando avisa un admin global. Se quita después del canario.
 async function diagnosticoSesion(req: Request, validadaCon: string): Promise<Record<string, unknown>> {
   const token = (req.headers.get('Authorization') || '').replace(/^Bearer(\s+|$)/i, '').trim();
   const s = await servicio();
@@ -254,7 +275,7 @@ Deno.serve(async (req) => {
     // ── Quién llama (antes de leer nada) ──
     const quien = await quienLlama(req, sb);
     if (quien.tipo === 'nadie') {
-      return json({ error: 'No autorizado', motivo: quien.motivo, ...(quien.detalle ? { detalle: quien.detalle } : {}) }, 401);
+      return json({ error: textoDelRechazo(quien.motivo), motivo: quien.motivo, ...(quien.detalle ? { detalle: quien.detalle } : {}) }, 401);
     }
     // TEMPORAL: diagnóstico de la sesión (ver diagnosticoSesion); va en las respuestas al admin
     let diagnostico: Record<string, unknown> | null = null;

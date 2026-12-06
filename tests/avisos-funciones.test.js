@@ -1,13 +1,16 @@
 // Edge Functions de avisos (enviar-push y notificar-observacion): quién puede llamarlas, a quién
 // avisan y qué límites aplican. Ejecuta el index.ts COMPLETO de cada una (tests/lib/avisos.js),
-// con el entorno como en PRODUCCIÓN (las cuatro claves, antiguas y nuevas) y Auth rechazando el
-// token de un usuario cuando el cliente lleva una clave secreta, y comprueba que
+// con el entorno como en PRODUCCIÓN (las cuatro claves, antiguas y nuevas) y, por defecto, con
+// Auth rechazando el token de un usuario cuando el cliente lleva una clave secreta (el caso
+// desfavorable: Supabase no dice qué hace y en producción no se ha visto), y comprueba que
 //   1) sin credenciales, con la clave pública o con una sesión no válida responden 401 con su
-//      motivo, sin leer ni enviar nada;
+//      motivo, sin leer ni enviar nada; la clave pública en Authorization sin sesión, que es lo
+//      que manda una página anterior a la v67 y lo que recibieron las funciones el 4-dic-2026,
+//      tiene motivo propio (app_desactualizada) y lo dice también en `error`;
 //   2) con sesión solo pasan el admin global, el admin de la empresa gestora del proyecto, y el
 //      fiscalizador y el residente de ESE proyecto (403 para los demás);
 //   3) la sesión se valida como lo hace la propia app (clave pública + token), sin depender de
-//      la clave de servicio: lo que falló en producción el 4-dic-2026;
+//      la clave de servicio;
 //   4) los destinatarios los calcula la función: residentes del proyecto menos quien avisa;
 //   5) otra función entra con la clave de servicio, que se valida preguntando a la base
 //      (public.llamada_de_servicio), sin comparar cadenas: vale la antigua, la nueva y cualquiera
@@ -20,11 +23,13 @@
 //   node avisos-funciones.test.js
 'use strict';
 const { RUTA_INDEX, leer, scriptPrincipal, prueba, resumen, assert } = require('./lib/arnes');
-const { rutaFuncion, ID, TOKEN, CLAVE_PUBLICA, CLAVE_ANONIMA, CLAVE_ANTIGUA, CLAVE_NUEVA, fixture, montarFuncion, deLaApp, deOtraFuncion, deLaAppAntigua, bloque } = require('./lib/avisos');
+const { rutaFuncion, ID, TOKEN, CLAVE_PUBLICA, CLAVE_ANONIMA, CLAVE_ANTIGUA, CLAVE_NUEVA, fixture, montarFuncion, deLaApp, deOtraFuncion, deLaAppAntigua, APP_DESACTUALIZADA, bloque } = require('./lib/avisos');
 
 const FUNCIONES = ['enviar-push', 'notificar-observacion'];
 const OTRA_SECRETA = 'zzz-otra-clave-secreta-con-nombre';
 const DESCONOCIDA = 'zzz-clave-que-la-base-no-conoce-000';
+// Con el prefijo de las claves publicables de Supabase, pero de otro proyecto: no está en el entorno
+const PUBLICABLE_AJENA = 'sb_publishable_' + 'zzz-de-otro-proyecto-000';
 function igual(real, esp, que){ assert(JSON.stringify(real) === JSON.stringify(esp), `${que}: se esperaba ${JSON.stringify(esp)} y salió ${JSON.stringify(real)}`); }
 
 // Un pedido válido para cada función: si alguien que no debe pasara, algo se enviaría.
@@ -53,9 +58,14 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
     const casos = [
       ['sin cabeceras', {}, { motivo: 'sin_credenciales' }],
       ['cabeceras vacías', { apikey: '', Authorization: 'Bearer ' }, { motivo: 'sin_credenciales' }],
-      ['app anterior a la v67 (clave pública como Bearer)', deLaAppAntigua(), { motivo: 'clave_no_valida' }],
+      // La clave pública en Authorization y ninguna sesión: app desactualizada, venga como venga
+      ['app anterior a la v67 (clave pública como Bearer)', deLaAppAntigua(), APP_DESACTUALIZADA],
+      ['la clave pública en las dos cabeceras', { apikey: CLAVE_PUBLICA, Authorization: 'Bearer ' + CLAVE_PUBLICA }, APP_DESACTUALIZADA],
+      ['la clave anónima antigua como Bearer', { Authorization: 'Bearer ' + CLAVE_ANONIMA }, APP_DESACTUALIZADA],
+      ['la clave anónima antigua en las dos cabeceras', { apikey: CLAVE_ANONIMA, Authorization: 'Bearer ' + CLAVE_ANONIMA }, APP_DESACTUALIZADA],
+      ['una clave publicable de otro proyecto como Bearer', { Authorization: 'Bearer ' + PUBLICABLE_AJENA }, APP_DESACTUALIZADA],
+      // En apikey sola no es la llamada de ninguna versión de la app: clave no válida, como antes
       ['solo la clave pública en apikey', { apikey: CLAVE_PUBLICA }, { motivo: 'clave_no_valida' }],
-      ['la clave anónima antigua en las dos cabeceras', { apikey: CLAVE_ANONIMA, Authorization: 'Bearer ' + CLAVE_ANONIMA }, { motivo: 'clave_no_valida' }],
       ['un Bearer cualquiera', { Authorization: 'Bearer zzz-cualquier-cosa-de-mas-de-veinte' }, { motivo: 'clave_no_valida' }],
       ['una clave que la base no reconoce', { apikey: DESCONOCIDA, Authorization: 'Bearer ' + DESCONOCIDA }, { motivo: 'clave_no_valida' }],
       ['clave pública y un token que no es de nadie', { apikey: CLAVE_PUBLICA, Authorization: caducado }, { motivo: 'sesion_no_valida', detalle: 'auth 403 bad_jwt' }],
@@ -75,6 +85,37 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
       const r = await f.invocar({ cabeceras: deLaApp('fis'), cuerpo: PEDIDO[slug]() });
       igual([r.status, r.cuerpo], [401, { error: 'No autorizado', motivo: 'sesion_no_valida', detalle: 'auth no respondió' }], slug + ', Auth caído');
       nadaEnviado(f, slug + ', Auth caído');
+    }
+  });
+
+  await prueba('app desactualizada, lo que recibieron las funciones el 4-dic-2026: 401 que lo dice en `error` y en `motivo`, sin preguntar a Auth; es solo el nombre de un rechazo', async () => {
+    const sinClavesPublicas = { SUPABASE_PUBLISHABLE_KEYS: undefined, SUPABASE_ANON_KEY: undefined };
+    for(const slug of FUNCIONES){
+      const f = montar(slug);
+      const r = await f.invocar({ cabeceras: deLaAppAntigua(), cuerpo: PEDIDO[slug]() });
+      igual([r.status, r.cuerpo], [401, APP_DESACTUALIZADA], slug + ': respuesta');
+      assert(/^App desactualizada: .*Recárgala/.test(r.cuerpo.error), slug + ': `error` es lo único que la página antigua escribe en su consola, y dice qué hacer');
+      // Lo mismo que quedó en los registros de Supabase: ninguna pregunta a Auth y dos a la base
+      // (la clave propia de la función, que vale, y la clave pública recibida, que no es de servicio)
+      igual(f.estado.getUser, [], slug + ': no se pregunta a Auth');
+      igual(f.estado.rpc, [{ nombre: 'llamada_de_servicio', conClave: CLAVE_ANTIGUA }, { nombre: 'llamada_de_servicio', conClave: CLAVE_PUBLICA }], slug + ': preguntas a la base');
+      igual(f.estado.lecturas, [], slug + ': ninguna lectura de tablas');
+      nadaEnviado(f, slug);
+      // Basta el prefijo de las claves publicables, aunque el entorno no tenga ninguna clave pública…
+      const porPrefijo = await montar(slug, { env: sinClavesPublicas }).invocar({ cabeceras: { Authorization: 'Bearer ' + PUBLICABLE_AJENA }, cuerpo: PEDIDO[slug]() });
+      igual([porPrefijo.status, porPrefijo.cuerpo], [401, APP_DESACTUALIZADA], slug + ': por el prefijo');
+      // …y sin prefijo ni entorno no hay cómo saber que es una clave pública: clave no válida
+      const sinSaberlo = await montar(slug, { env: sinClavesPublicas }).invocar({ cabeceras: deLaAppAntigua(), cuerpo: PEDIDO[slug]() });
+      igual([sinSaberlo.status, sinSaberlo.cuerpo], [401, { error: 'No autorizado', motivo: 'clave_no_valida' }], slug + ': sin prefijo ni entorno');
+      // No da ni quita acceso. La app de hoy entra aunque la clave pública venga también en apikey;
+      igual((await montar(slug).invocar({ cabeceras: deLaApp('fis'), cuerpo: PEDIDO[slug]() })).status, 200, slug + ': la app de hoy');
+      // otra función entra con su clave de servicio en apikey aunque en Authorization venga la pública;
+      const deServicio = slug === 'enviar-push' ? { usuarioIds: [ID.res1], titulo: 'ZZZ' } : PEDIDO[slug]();
+      igual((await montar(slug).invocar({ cabeceras: { apikey: CLAVE_ANTIGUA, Authorization: 'Bearer ' + CLAVE_PUBLICA }, cuerpo: deServicio })).status, 200, slug + ': clave de servicio en apikey y la pública en Authorization');
+      // y un token que Auth no da por bueno sigue siendo una sesión no válida, con la clave pública en apikey o sin ella
+      for(const cabeceras of [{ apikey: CLAVE_PUBLICA, Authorization: 'Bearer zzzsesion.tok-caducado.zzzfirma' }, { apikey: PUBLICABLE_AJENA, Authorization: 'Bearer zzzsesion.tok-caducado.zzzfirma' }, { Authorization: 'Bearer zzzsesion.tok-caducado.zzzfirma' }]){
+        igual((await montar(slug).invocar({ cabeceras, cuerpo: PEDIDO[slug]() })).cuerpo.motivo, 'sesion_no_valida', slug + ': token caducado con apikey ' + (cabeceras.apikey ? cabeceras.apikey.slice(0, 14) : '(sin)'));
+      }
     }
   });
 
@@ -147,7 +188,7 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
     }
   });
 
-  await prueba('lo que falló el 4-dic: aunque Auth rechace el token de un usuario cuando el cliente lleva una clave secreta, el admin y el residente entran', async () => {
+  await prueba('rechace o acepte Auth el token de un usuario cuando el cliente lleva una clave secreta (Supabase no lo dice), el admin, el residente y el fiscalizador entran', async () => {
     const escenarios = [
       ['producción hoy: las cuatro claves', {}],
       ['las claves de servicio antiguas ya no valen', { clavesValidas: [CLAVE_NUEVA] }],
@@ -491,15 +532,24 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
       assert(!/Deno\.env\.get\(['"]SERVICE_ROLE_KEY['"]\)/.test(codigo), slug + ': sigue leyendo el secreto manual SERVICE_ROLE_KEY');
       assert(!/supabase\.co/.test(codigo), slug + ': lleva escrita la dirección del proyecto');
       igual((codigo.match(/req\.headers\.get\(/g) || []).length, 3, slug + ': solo se leen Authorization y apikey (y Authorization otra vez en el diagnóstico temporal)');
-      assert(/const quien = await quienLlama\(req, sb\);\s+if \(quien\.tipo === 'nadie'\) \{\s+return json\(\{ error: 'No autorizado', motivo: quien\.motivo, \.\.\.\(quien\.detalle \? \{ detalle: quien\.detalle \} : \{\}\) \}, 401\);/.test(codigo), slug + ': el control va antes de leer el cuerpo');
+      assert(/const quien = await quienLlama\(req, sb\);\s+if \(quien\.tipo === 'nadie'\) \{\s+return json\(\{ error: textoDelRechazo\(quien\.motivo\), motivo: quien\.motivo, \.\.\.\(quien\.detalle \? \{ detalle: quien\.detalle \} : \{\}\) \}, 401\);/.test(codigo), slug + ': el control va antes de leer el cuerpo');
       assert(codigo.indexOf('await quienLlama(req, sb)') < codigo.indexOf('await req.json()'), slug + ': el cuerpo se lee después del control');
     }
     // La sesión se pregunta primero con las claves públicas; con ese cliente no se lee ninguna tabla
     const validar = sinComentarios(quien).slice(sinComentarios(quien).indexOf('function clavesPublicas'), sinComentarios(quien).indexOf('async function quienLlama'));
     assert(validar.indexOf('for (const clave of clavesPublicas(apikey))') > 0 && validar.indexOf('for (const clave of clavesPublicas(apikey))') < validar.indexOf('preguntarASesion(sb, token)'), 'primero las claves públicas, después el cliente de servicio');
     assert(!/\.from\(|\.rpc\(/.test(validar), 'con los clientes de clave pública solo se pregunta a Auth');
+    // El motivo «app_desactualizada» solo pone nombre a un 401: se decide después de la sesión y de
+    // la clave de servicio, justo antes del rechazo final, y sin preguntar a nadie
+    const decidir = sinComentarios(quien).slice(sinComentarios(quien).indexOf('async function quienLlama'), sinComentarios(quien).indexOf('function textoDelRechazo'));
+    const pasos = ["if (s.userId) return { tipo: 'usuario'", "if (apikey && await esClaveDeServicio(apikey)) return { tipo: 'servicio' };", "if (bearer && bearer !== apikey && await esClaveDeServicio(bearer)) return { tipo: 'servicio' };",
+                   "if (esClavePublica(bearer)) return { tipo: 'nadie', motivo: 'app_desactualizada' };", "return pareceSesion ? { tipo: 'nadie', motivo: 'sesion_no_valida', detalle } : { tipo: 'nadie', motivo: 'clave_no_valida' };"];
+    igual(pasos.map(p => decidir.split(p).length - 1), [1, 1, 1, 1, 1], 'cada paso de quienLlama está una vez');
+    igual(pasos.map(p => decidir.indexOf(p)).slice().sort((a, b) => a - b), pasos.map(p => decidir.indexOf(p)), 'y en este orden: sesión, clave de servicio, app desactualizada, rechazo general');
+    const esPublica = sinComentarios(quien).slice(sinComentarios(quien).indexOf('function esClavePublica'), sinComentarios(quien).indexOf('async function preguntarASesion'));
+    assert(!/await|createClient|\.rpc\(|\.from\(|getUser/.test(esPublica), 'esClavePublica no pregunta a Auth ni a la base');
     // El diagnóstico es temporal y está marcado para quitarlo
-    assert(/\/\/ TEMPORAL: para confirmar por qué falló el bloque 2 el 4-dic-2026/.test(quien) &&/if \(rol === 'admin'\) diagnostico = await diagnosticoSesion\(req, quien\.validadaCon\);/.test(sinComentarios(leer(rutaFuncion('enviar-push')))), 'diagnóstico temporal marcado y solo para el admin');
+    assert(/\/\/ TEMPORAL, para el canario: dice, SIN ningún valor,/.test(quien) && /Se quita después del canario\./.test(quien) && /if \(rol === 'admin'\) diagnostico = await diagnosticoSesion\(req, quien\.validadaCon\);/.test(sinComentarios(leer(rutaFuncion('enviar-push')))), 'diagnóstico temporal marcado y solo para el admin');
     const resumenCartera = sinComentarios(leer(rutaFuncion('resumen-cartera')));
     assert(!/SUPABASE_ANON_KEY/.test(resumenCartera), 'resumen-cartera sigue leyendo SUPABASE_ANON_KEY');
     assert(resumenCartera.includes("headers: { 'Content-Type': 'application/json', 'apikey': s.clave, 'Authorization': `Bearer ${s.clave}` },"), 'resumen-cartera llama a enviar-push con la clave de servicio en apikey y como Bearer');
@@ -514,7 +564,7 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
   await prueba('ni las claves ni los tokens salen en ninguna respuesta ni en la consola', () => {
     const respuestas = VISTO.flatMap(e => e.respuestas), consola = VISTO.flatMap(e => e.consola);
     assert(respuestas.length >= 300, 'respuestas revisadas: ' + respuestas.length);
-    for(const valor of [CLAVE_ANTIGUA, CLAVE_NUEVA, CLAVE_PUBLICA, CLAVE_ANONIMA, OTRA_SECRETA, DESCONOCIDA, 'zzzsesion.tok-', 'zzz-resend', 'zzz-vapid-privada']){
+    for(const valor of [CLAVE_ANTIGUA, CLAVE_NUEVA, CLAVE_PUBLICA, CLAVE_ANONIMA, OTRA_SECRETA, DESCONOCIDA, PUBLICABLE_AJENA, 'zzzsesion.tok-', 'zzz-resend', 'zzz-vapid-privada']){
       assert(!respuestas.some(t => t.includes(valor)), 'alguna respuesta lleva ' + valor.slice(0, 14) + '…');
       assert(!consola.some(t => t.includes(valor)), 'la consola lleva ' + valor.slice(0, 14) + '…');
     }

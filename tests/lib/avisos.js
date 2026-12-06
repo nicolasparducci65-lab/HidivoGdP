@@ -73,9 +73,10 @@ function fixture(){
 //   env            variables de entorno además de las fijas (undefined quita una)
 //   clavesValidas  claves que la API acepta como de servicio (por defecto, la antigua y la nueva)
 //   sesionConClaveSecreta  qué hace Auth cuando le preguntan por la sesión de un usuario con una
-//                  clave SECRETA nueva en apikey. Supabase no lo documenta. 'rechaza' (por
-//                  defecto): responde 401, que es como se comportó producción el 4-dic-2026;
-//                  'acepta': devuelve el usuario. Las funciones tienen que valer en los dos casos.
+//                  clave SECRETA nueva en apikey. Supabase no lo documenta y en producción no se
+//                  ha visto todavía (lo dirá el diagnóstico temporal del canario). 'rechaza' (por
+//                  defecto): responde 401, que es el caso desfavorable; 'acepta': devuelve el
+//                  usuario. Las funciones tienen que valer en los dos casos.
 //   authCaido      Auth no responde: getUser lanza
 //   sinFuncionSql  la base no tiene public.llamada_de_servicio (migración sin aplicar)
 //   pushFalla      endpoint → código HTTP con el que falla web-push (o 0 = sin respuesta)
@@ -176,11 +177,13 @@ function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_
   return { slug, url, fx, estado, invocar, responder, enviados };
 }
 
-// La lógica que falló en producción el 4-dic-2026, como dos sustituciones sobre el fuente de hoy:
-// la función vuelve a elegir primero la clave secreta nueva y a validar la sesión SOLO con su
-// cliente de servicio. Se usa (montarFuncion con `alterar: comoEl4Dic`) para comprobar que este
-// arnés reproduce aquel 401: las pruebas de entonces no lo vieron porque su doble de Auth daba
-// por buena cualquier sesión preguntada con una clave de servicio.
+// Cómo validaba la sesión el código que se desplegó el 4-dic-2026 (y se retiró esa noche), como
+// dos sustituciones sobre el fuente de hoy: la función vuelve a elegir primero la clave secreta
+// nueva y a validar la sesión SOLO con su cliente de servicio. En producción ese camino no llegó
+// a ejecutarse: las llamadas de aquella noche venían de una página anterior a la v67, sin sesión
+// (ver «app desactualizada» en las pruebas). Así que no se sabe qué responde Auth en ese caso. Se
+// usa (montarFuncion con `alterar: comoEl4Dic`) para comprobar que, si Auth rechazara la sesión
+// preguntada con una clave secreta, aquel código no avisaría y el de hoy sí.
 const COMO_EL_4_DIC = [
   ["if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });",
    "if (typeof porDefecto === 'string' && porDefecto.trim()) lista.unshift({ clave: porDefecto.trim(), origen: 'nueva' });"],
@@ -197,8 +200,10 @@ function comoEl4Dic(fuente){
 // Cabeceras de cada clase de llamador
 const deLaApp = usuario => ({ 'Content-Type': 'application/json', apikey: CLAVE_PUBLICA, Authorization: 'Bearer ' + TOKEN[usuario] });
 const deOtraFuncion = (clave = CLAVE_ANTIGUA) => ({ 'Content-Type': 'application/json', apikey: clave, Authorization: 'Bearer ' + clave });
-// La app anterior a la v67: la clave pública como Bearer y nada más
+// La app anterior a la v67: la clave pública como Bearer y nada más (ni apikey ni sesión)
 const deLaAppAntigua = () => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + CLAVE_PUBLICA });
+// Lo que responden las funciones a esa llamada
+const APP_DESACTUALIZADA = { error: 'App desactualizada: esta página de HIDIVO es de una versión anterior y no manda tu sesión. Recárgala para que salgan los avisos.', motivo: 'app_desactualizada' };
 
 // Bloque de un index.ts entre sus marcas «INICIO <nombre>» y «FIN <nombre>» (sin la línea de INICIO).
 function bloque(slug, nombre){
@@ -209,4 +214,4 @@ function bloque(slug, nombre){
   return fuente.slice(fuente.indexOf('\n', ini) + 1, fin);
 }
 
-module.exports = { rutaFuncion, U, ID, USUARIOS, TOKEN, CLAVE_PUBLICA, CLAVE_ANONIMA, CLAVE_ANTIGUA, CLAVE_NUEVA, URL_BASE, fixture, montarFuncion, comoEl4Dic, deLaApp, deOtraFuncion, deLaAppAntigua, bloque };
+module.exports = { rutaFuncion, U, ID, USUARIOS, TOKEN, CLAVE_PUBLICA, CLAVE_ANONIMA, CLAVE_ANTIGUA, CLAVE_NUEVA, URL_BASE, fixture, montarFuncion, comoEl4Dic, deLaApp, deOtraFuncion, deLaAppAntigua, APP_DESACTUALIZADA, bloque };
