@@ -2901,7 +2901,7 @@ function toggleMenuUsuario(ev){
 // pestaña, porque puede ir por delante de la página. Una pestaña abierta desde antes de una
 // publicación sigue ejecutando el código viejo: el 4-dic-2026 una que seguía con la v66, con la
 // v67 ya publicada, mandó sus avisos sin sesión.
-const VERSION_APP = 68;
+const VERSION_APP = 69;
 const VERSION_CADA_MS = 15 * 60 * 1000;     // cada cuánto se pregunta si hay una versión nueva
 const VERSION_SEPARACION_MS = 60 * 1000;    // nunca más seguido que esto, salvo que se fuerce
 const VERSION_ESPERA_RECARGA_MS = 8000;     // lo más que «Recargar» espera a la red antes de recargar
@@ -7120,6 +7120,7 @@ async function guardarRegistroOffline(payload){
     idLocal: (crypto.randomUUID ? crypto.randomUUID() : 'off-'+Date.now()+'-'+Math.random()),
     creadoOffline: new Date().toISOString(),
     tipo: 'libro',
+    idServidor: payload.id || nuevoUuid(),   // id que tendrá el registro en el servidor (ver idServidorDeItem)
     proyecto_id: currentProyecto,
     payload,
     rubros: libroRubrosSeleccionados.filter(r=>r.cantidad>0).map(r=>({id:r.id, cantidad:r.cantidad})),
@@ -7135,11 +7136,13 @@ async function guardarRegistroOffline(payload){
   actualizarIndicadorOffline();
 }
 
-async function guardarObservacionOffline(titulo, descripcion){
+// idYaIntentado: el id con el que el guardado con señal ya intentó crear la fila (pudo llegar al servidor)
+async function guardarObservacionOffline(titulo, descripcion, idYaIntentado){
   const item = {
     idLocal: (crypto.randomUUID ? crypto.randomUUID() : 'off-'+Date.now()+'-'+Math.random()),
     creadoOffline: new Date().toISOString(),
     tipo: 'observacion',
+    idServidor: idYaIntentado || nuevoUuid(),
     proyecto_id: currentProyecto,
     titulo, descripcion,
     plano_id: window._obsNuevaPlano||null,
@@ -7156,12 +7159,13 @@ async function guardarObservacionOffline(titulo, descripcion){
   actualizarIndicadorOffline();
 }
 
-async function guardarSolicitudOffline(titulo, tipoSol, descripcion){
+async function guardarSolicitudOffline(titulo, tipoSol, descripcion, idYaIntentado){
   const files = [...document.getElementById('solNuevaArchivos').files];
   const item = {
     idLocal: (crypto.randomUUID ? crypto.randomUUID() : 'off-'+Date.now()+'-'+Math.random()),
     creadoOffline: new Date().toISOString(),
     tipo: 'solicitud',
+    idServidor: idYaIntentado || nuevoUuid(),
     proyecto_id: currentProyecto,
     titulo, descripcion, tipoSol,
     archivos: files.map(f=>({blob:f, nombre:f.name, tipoMime:f.type})),
@@ -7171,6 +7175,41 @@ async function guardarSolicitudOffline(titulo, tipoSol, descripcion){
   cerrarModal('modalNuevaSolicitud');
   toast('📴 Sin señal: solicitud guardada en este dispositivo. Se enviará al volver la conexión.','info');
   actualizarIndicadorOffline();
+}
+
+// ── Un ítem de la cola = una sola fila en el servidor ──
+// Cada ítem (registro del Libro, observación, solicitud) lleva el id que tendrá su fila en el
+// servidor (idServidor). Si la página se recarga o se cierra a mitad de la subida, el ítem sigue
+// en la cola y la pasada siguiente lo retoma: encuentra la fila por ese id y sigue desde donde
+// quedó, en vez de crear otra. Los ítems guardados por versiones anteriores no traen idServidor:
+// se usa su idLocal si es un UUID y, si no, se genera uno; en los dos casos se guarda en la cola
+// ANTES de crear nada en el servidor.
+const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function esUuid(v){
+  return typeof v === 'string' && RE_UUID.test(v);
+}
+async function idServidorDeItem(item){
+  if(esUuid(item.idServidor)) return item.idServidor;
+  item.idServidor = esUuid(item.idLocal) ? item.idLocal : nuevoUuid();
+  await idbGuardar(item);
+  return item.idServidor;
+}
+// La fila que este ítem ya dejó en el servidor en una pasada anterior, o null si aún no existe.
+async function filaYaSubidaDeItem(tabla, id, item){
+  const { data, error } = await sb.from(tabla).select('*').eq('id', id).maybeSingle();
+  if(error) throw error;
+  if(data && data.proyecto_id !== item.proyecto_id) throw new Error('el identificador de este registro ya existe en otro proyecto');
+  return data || null;
+}
+// Respuesta de una escritura de los hijos de un registro de la cola: un error de red se lanza,
+// para que el ítem siga en la cola y se retome después; cualquier otro error solo se anota en la
+// consola, como antes (el registro queda con lo que sí se guardó).
+function exigirRedOffline(r, que){
+  if(r?.error){
+    if(esErrorDeRed(r.error)) throw r.error;
+    console.warn('Sincronización offline, ' + que + ':', r.error);
+  }
+  return r;
 }
 
 let _sincronizandoOffline = false;
@@ -7225,31 +7264,61 @@ async function sincronizarRegistrosOffline(){
         }
         await idbBorrar(item.idLocal); continue;
       }
-      // Número definitivo asignado al sincronizar (evita choques)
-      const { data: maxN } = await sb.from('libro_obra').select('numero_registro')
-        .eq('proyecto_id', item.proyecto_id).order('numero_registro',{ascending:false}).limit(1);
-      const payload = {...item.payload, numero_registro: (maxN?.[0]?.numero_registro||0)+1};
-      const { data: registro, error } = await sb.from('libro_obra').insert(payload).select().single();
-      if(error) throw error;
-      await sb.from('libro_obra_aprobaciones').insert({registro_id:registro.id, accion:item.esAprobador?'aprobado':'enviado', autor_id:item.autorId});
-      if(item.items?.length){
-        await sb.from('libro_obra_items').insert(item.items.map(i=>({
+      // Registro del Libro. Cada paso mira antes qué dejó ya en el servidor una pasada anterior de
+      // este mismo ítem (recarga o cierre a mitad de la subida), para no repetirlo.
+      const idRegistro = await idServidorDeItem(item);
+      let registro = await filaYaSubidaDeItem('libro_obra', idRegistro, item);
+      const retomado = !!registro;
+      if(!registro){
+        // Número definitivo asignado al sincronizar (evita choques)
+        const { data: maxN, error: eMax } = await sb.from('libro_obra').select('numero_registro')
+          .eq('proyecto_id', item.proyecto_id).order('numero_registro',{ascending:false}).limit(1);
+        if(eMax) throw eMax;
+        const { data, error } = await sb.from('libro_obra').insert({...item.payload, id: idRegistro, numero_registro: (maxN?.[0]?.numero_registro||0)+1}).select().single();
+        if(error) throw error;
+        registro = data;
+      }
+      // ¿Falta este grupo de hijos? En un registro recién creado, siempre; en uno retomado, solo si
+      // no hay ninguno (cada grupo se inserta de una vez: o están todos o no hay ninguno).
+      const falta = async tabla => {
+        if(!retomado) return true;
+        const { data, error } = await sb.from(tabla).select('id').eq('registro_id', registro.id).limit(1);
+        if(error) throw error;
+        return !data?.length;
+      };
+      if(await falta('libro_obra_aprobaciones')){
+        exigirRedOffline(await sb.from('libro_obra_aprobaciones').insert({registro_id:registro.id, accion:item.esAprobador?'aprobado':'enviado', autor_id:item.autorId}), 'aprobación');
+      }
+      if(item.items?.length && await falta('libro_obra_items')){
+        exigirRedOffline(await sb.from('libro_obra_items').insert(item.items.map(i=>({
           registro_id: registro.id, item_id: i.item_id||null,
           nombre_libre: i.item_id?null:i.nombre, tipo: i.tipo, cantidad: i.cantidad
-        })));
+        }))), 'equipos y materiales');
       }
       if(item.rubros?.length){
-        await sb.from('libro_obra_rubros').insert(item.rubros.map(r=>({
-          registro_id: registro.id, rubro_id: r.id, cantidad_dia: r.cantidad
-        })));
+        if(await falta('libro_obra_rubros')){
+          exigirRedOffline(await sb.from('libro_obra_rubros').insert(item.rubros.map(r=>({
+            registro_id: registro.id, rubro_id: r.id, cantidad_dia: r.cantidad
+          }))), 'rubros');
+        }
+        // La cantidad ejecutada de cada rubro se pone como la suma de sus registros, no como «la
+        // anterior más esta»: repetir el paso en otra pasada deja el mismo número.
         for(const r of item.rubros){
-          const { data: rub } = await sb.from('rubros').select('cantidad_ejecutada').eq('id',r.id).single();
-          await sb.from('rubros').update({cantidad_ejecutada:(rub?.cantidad_ejecutada||0)+r.cantidad}).eq('id',r.id);
+          try{ await recalcularRubro(r.id, true); }
+          catch(e){ if(esErrorDeRed(e)) throw e; console.warn('Sincronización offline, cantidad del rubro:', e); }
         }
       }
       // Desde aquí el servidor ya contiene todo lo que este ítem representaba
       window._offlineYaEnServidor.add(item.idLocal);
+      // Fotos que ya quedaron registradas en una pasada anterior (por su orden)
+      let ordenesYa = new Set();
+      if(retomado && item.fotos?.length){
+        const { data: fotosYa, error: eFotos } = await sb.from('libro_obra_fotos').select('orden').eq('registro_id', registro.id);
+        if(eFotos) throw eFotos;
+        ordenesYa = new Set((fotosYa||[]).map(x => x.orden));
+      }
       for(let i=0; i<(item.fotos||[]).length; i++){
+        if(ordenesYa.has(i+1)) continue;
         const f = item.fotos[i];
         try{
           const file = new File([f.blob], f.nombre, {type:f.tipo});
@@ -7258,7 +7327,7 @@ async function sincronizarRegistrosOffline(){
         }catch(e){ console.warn('Foto offline:', e); adjuntosFallidos.push((f.nombre||'foto')+': '+(e?.message||e)); }
       }
       if(!item.esAprobador){
-        notificarFiscalizadorViaDM(`📖 Registro N°${payload.numero_registro} del libro de obra por aprobar`, `Fecha: ${payload.fecha} (registrado sin señal)`);
+        notificarFiscalizadorViaDM(`📖 Registro N°${registro.numero_registro} del libro de obra por aprobar`, `Fecha: ${registro.fecha} (registrado sin señal)`);
       }
       await idbBorrar(item.idLocal);
       window._offlineYaEnServidor.delete(item.idLocal);
@@ -7291,20 +7360,38 @@ async function sincronizarRegistrosOffline(){
 }
 
 async function subirObservacionOffline(item, fallidos=[]){
-  const { data: ultima } = await sb.from('observaciones').select('numero')
-    .eq('proyecto_id', item.proyecto_id).order('numero',{ascending:false}).limit(1);
-  const numero = (ultima?.[0]?.numero||0) + 1;
-  const { data: obs, error } = await escribirObsConPin({
-    proyecto_id: item.proyecto_id, plano_id: item.plano_id, numero,
-    titulo: item.titulo, descripcion: item.descripcion||null, estado: 'abierta',
-    pin_x: item.pin_x, pin_y: item.pin_y, pin_pagina: item.pin_pagina||1, creado_por: item.autorId
-  }, fila => sb.from('observaciones').insert(fila).select().single());
-  if(error) throw error;
-  for(const f of (item.fotos||[])){
+  // Si una pasada anterior de este ítem ya creó la observación, se sigue con esa (ver idServidorDeItem)
+  const idObs = await idServidorDeItem(item);
+  let obs = await filaYaSubidaDeItem('observaciones', idObs, item);
+  const retomada = !!obs;
+  if(!obs){
+    const { data: ultima, error: eUltima } = await sb.from('observaciones').select('numero')
+      .eq('proyecto_id', item.proyecto_id).order('numero',{ascending:false}).limit(1);
+    if(eUltima) throw eUltima;
+    const { data, error } = await escribirObsConPin({
+      id: idObs,
+      proyecto_id: item.proyecto_id, plano_id: item.plano_id, numero: (ultima?.[0]?.numero||0) + 1,
+      titulo: item.titulo, descripcion: item.descripcion||null, estado: 'abierta',
+      pin_x: item.pin_x, pin_y: item.pin_y, pin_pagina: item.pin_pagina||1, creado_por: item.autorId
+    }, fila => sb.from('observaciones').insert(fila).select().single());
+    if(error) throw error;
+    obs = data;
+  }
+  const numero = obs.numero;
+  // Fotos que ya quedaron registradas en una pasada anterior: la ruta lleva el número de la foto
+  let urlsYa = [];
+  if(retomada && item.fotos?.length){
+    const { data: fotosYa, error: eFotos } = await sb.from('observacion_fotos').select('url').eq('observacion_id', obs.id);
+    if(eFotos) throw eFotos;
+    urlsYa = (fotosYa||[]).map(x => String(x.url||''));
+  }
+  for(let i=0; i<(item.fotos||[]).length; i++){
+    const f = item.fotos[i], marca = `observaciones/${obs.id}/sinsenal-${i+1}-`;
+    if(urlsYa.some(u => u.includes(marca))) continue;
     try{
       const file = new File([f.blob], f.nombre, {type:f.tipoMime});
       const comprimida = await comprimirImagenObs(file);
-      const path = `observaciones/${obs.id}/${Date.now()}_${nombreArchivoSeguro(comprimida.name)}`;
+      const path = `${marca}${Date.now()}_${nombreArchivoSeguro(comprimida.name)}`;
       const { error: upErr } = await sb.storage.from('hidivo-fotos').upload(path, comprimida, {contentType:comprimida.type, upsert:true});
       if(upErr) throw upErr;
       const { data: urlData } = sb.storage.from('hidivo-fotos').getPublicUrl(path);
@@ -7319,31 +7406,46 @@ async function subirObservacionOffline(item, fallidos=[]){
 // Todo o nada: si un archivo no sube, la solicitud sigue en la cola del dispositivo
 // (no se pierde) y el aviso de sincronización dice cuál falló.
 async function subirSolicitudOffline(item, fallidos=[]){
-  const solId = nuevoUuid();
-  const subida = await subirAdjuntosTodoONada('hidivo-archivos', `solicitudes/${solId}`,
-    (item.archivos||[]).map(f=>({archivo:new File([f.blob], f.nombre, {type:f.tipoMime}), nombre:f.nombre, tipo:f.tipoMime})));
-  if(subida.error){
-    if(!esErrorDeRed(subida.error)) fallidos.push(`la solicitud «${item.titulo}» sigue pendiente en este dispositivo (${subida.mensaje})`);
-    throw subida.error;
+  // Si una pasada anterior de este ítem ya creó la solicitud, se sigue con esa (ver idServidorDeItem).
+  // Sus archivos se registran de una vez: o están todos o no hay ninguno.
+  const solId = await idServidorDeItem(item);
+  let sol = await filaYaSubidaDeItem('solicitudes', solId, item);
+  let archivosListos = !(item.archivos||[]).length;
+  if(sol && !archivosListos){
+    const { data: ya, error: eYa } = await sb.from('solicitud_archivos').select('id').eq('solicitud_id', solId).limit(1);
+    if(eYa) throw eYa;
+    archivosListos = !!ya?.length;
   }
-  const { data: ultima } = await sb.from('solicitudes').select('numero')
-    .eq('proyecto_id', item.proyecto_id).order('numero',{ascending:false}).limit(1);
-  const numero = (ultima?.[0]?.numero||0) + 1;
-  const { data: sol, error } = await sb.from('solicitudes').insert({
-    id: solId,
-    proyecto_id: item.proyecto_id, numero, tipo: item.tipoSol,
-    titulo: item.titulo, descripcion: item.descripcion||null,
-    estado: 'pendiente', creado_por: item.autorId
-  }).select().single();
-  if(error){ await retirarAdjuntos('hidivo-archivos', subida.adjuntos); throw error; }
-  if(subida.adjuntos.length){
-    const { error: eArch } = await sb.from('solicitud_archivos').insert(subida.adjuntos.map(a=>({solicitud_id:sol.id, url:a.url, nombre:a.nombre})));
-    if(eArch){
-      await sb.from('solicitudes').delete().eq('id', sol.id);
-      await retirarAdjuntos('hidivo-archivos', subida.adjuntos);
-      throw eArch;
+  if(!sol || !archivosListos){
+    const subida = await subirAdjuntosTodoONada('hidivo-archivos', `solicitudes/${solId}`,
+      (item.archivos||[]).map(f=>({archivo:new File([f.blob], f.nombre, {type:f.tipoMime}), nombre:f.nombre, tipo:f.tipoMime})));
+    if(subida.error){
+      if(!esErrorDeRed(subida.error)) fallidos.push(`la solicitud «${item.titulo}» sigue pendiente en este dispositivo (${subida.mensaje})`);
+      throw subida.error;
+    }
+    if(!sol){
+      const { data: ultima, error: eUltima } = await sb.from('solicitudes').select('numero')
+        .eq('proyecto_id', item.proyecto_id).order('numero',{ascending:false}).limit(1);
+      if(eUltima){ await retirarAdjuntos('hidivo-archivos', subida.adjuntos); throw eUltima; }
+      const { data, error } = await sb.from('solicitudes').insert({
+        id: solId,
+        proyecto_id: item.proyecto_id, numero: (ultima?.[0]?.numero||0) + 1, tipo: item.tipoSol,
+        titulo: item.titulo, descripcion: item.descripcion||null,
+        estado: 'pendiente', creado_por: item.autorId
+      }).select().single();
+      if(error){ await retirarAdjuntos('hidivo-archivos', subida.adjuntos); throw error; }
+      sol = data;
+    }
+    if(subida.adjuntos.length){
+      const { error: eArch } = await sb.from('solicitud_archivos').insert(subida.adjuntos.map(a=>({solicitud_id:sol.id, url:a.url, nombre:a.nombre})));
+      if(eArch){
+        await sb.from('solicitudes').delete().eq('id', sol.id);
+        await retirarAdjuntos('hidivo-archivos', subida.adjuntos);
+        throw eArch;
+      }
     }
   }
+  const numero = sol.numero;
   notificarResidenteViaDM('solicitud', item.titulo, item.descripcion);
   notificarPorEmail('solicitud', item.titulo, item.descripcion, numero);
   notificarPorPush('solicitud', `Nueva solicitud: ${item.titulo}`, item.descripcion||'');
@@ -8122,6 +8224,9 @@ async function guardarRegistroLibro(){
   btnGuardar.innerHTML = 'Guardando...';
 
   const payload = {
+    // id fijado aquí: si el guardado cae a la cola sin señal por un error de red, la cola reintenta
+    // con el mismo id y no duplica un registro que sí llegó al servidor
+    id: nuevoUuid(),
     proyecto_id: currentProyecto,
     fecha,
     numero_registro: parseInt(document.getElementById('lNumRegistro').value)||null,
@@ -10066,6 +10171,8 @@ async function guardarObservacionNueva(){
     btn.disabled=false; btn.textContent='Guardar';
     return;
   }
+  // id fijado aquí: si hay un error de red, la cola sin señal reintenta con el mismo id
+  const idObs = nuevoUuid();
   let siguienteNumero, obs, error;
   try{
     const { data: ultima } = await sb.from('observaciones')
@@ -10073,6 +10180,7 @@ async function guardarObservacionNueva(){
       .order('numero', {ascending:false}).limit(1);
     siguienteNumero = (ultima?.[0]?.numero||0) + 1;
     ({ data: obs, error } = await escribirObsConPin({
+      id: idObs,
       proyecto_id: currentProyecto,
       plano_id: window._obsNuevaPlano||null,
       numero: siguienteNumero,
@@ -10087,7 +10195,7 @@ async function guardarObservacionNueva(){
   }catch(e){ error = e; }
   if(error){
     if(esErrorDeRed(error)){
-      await guardarObservacionOffline(titulo, desc);
+      await guardarObservacionOffline(titulo, desc, idObs);
       btn.disabled=false; btn.textContent='Guardar';
       return;
     }
@@ -15586,7 +15694,7 @@ async function guardarNuevaSolicitud(){
   const subida = await subirAdjuntosTodoONada('hidivo-archivos', `solicitudes/${solId}`,
     [...document.getElementById('solNuevaArchivos').files].map(f=>({archivo:f, nombre:f.name, tipo:f.type})));
   if(subida.error){
-    if(esErrorDeRed(subida.error)) await guardarSolicitudOffline(titulo, tipo, desc);
+    if(esErrorDeRed(subida.error)) await guardarSolicitudOffline(titulo, tipo, desc, solId);
     else toast(`No se pudo subir ${subida.mensaje}. La solicitud no se envió`,'error');
     btn.disabled=false; btn.textContent='Enviar solicitud';
     return;
@@ -15610,7 +15718,7 @@ async function guardarNuevaSolicitud(){
   if(error){
     await retirarAdjuntos('hidivo-archivos', subida.adjuntos);
     if(esErrorDeRed(error)){
-      await guardarSolicitudOffline(titulo, tipo, desc);
+      await guardarSolicitudOffline(titulo, tipo, desc, solId);
       btn.disabled=false; btn.textContent='Enviar solicitud';
       return;
     }
@@ -16587,10 +16695,17 @@ async function cambiarEstadoRubro(id, estado){
 // respeta. El total se redondea a 4 decimales (redondear4Libro) antes de comparar con el contrato y de
 // escribirlo. Lanza si alguna consulta falla: quien llama decide cómo avisar. Devuelve {total, estado}.
 // La usan el botón «Recalcular» de la tabla (recalcularRubros) y el modal de trazabilidad.
-async function recalcularRubro(rubroId){
+// Con soloCantidad escribe solo la cantidad y no toca el estado (devuelve estado null): así la usa
+// la sincronización de la cola sin señal, que antes sumaba sobre el valor anterior sin tocar el estado.
+async function recalcularRubro(rubroId, soloCantidad=false){
   const filas = await traerPaginado(()=> sb.from('libro_obra_rubros').select('id,cantidad_dia').eq('rubro_id', rubroId).order('id'), 1000, true);
   // Redondeada a 4 decimales (como los acumulados del libro): sin residuo flotante en cantidad_ejecutada
   const total = redondear4Libro(filas.reduce((acc, r) => acc + (parseFloat(r.cantidad_dia)||0), 0));
+  if(soloCantidad){
+    const { error: errCantidad } = await sb.from('rubros').update({ cantidad_ejecutada: total }).eq('id', rubroId);
+    if(errCantidad) throw errCantidad;
+    return { total, estado: null };
+  }
   const { data: rubroActual, error: errLectura } = await sb.from('rubros').select('cantidad_contrato,estado').eq('id', rubroId).single();
   if(errLectura) throw errLectura;
   let nuevoEstado = rubroActual?.estado || 'planificado';
