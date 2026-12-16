@@ -74,7 +74,7 @@ function fixture(){
 //   clavesValidas  claves que la API acepta como de servicio (por defecto, la antigua y la nueva)
 //   sesionConClaveSecreta  qué hace Auth cuando le preguntan por la sesión de un usuario con una
 //                  clave SECRETA nueva en apikey. Supabase no lo documenta y en producción no se
-//                  ha visto todavía (lo dirá el diagnóstico temporal del canario). 'rechaza' (por
+//                  ha visto todavía (en el canario del 15-dic-2026 Auth la aceptó con la clave de SUPABASE_SERVICE_ROLE_KEY; con la de SUPABASE_SECRET_KEYS no se ha visto). 'rechaza' (por
 //                  defecto): responde 401, que es el caso desfavorable; 'acepta': devuelve el
 //                  usuario. Las funciones tienen que valer en los dos casos.
 //   authCaido      Auth no responde: getUser lanza

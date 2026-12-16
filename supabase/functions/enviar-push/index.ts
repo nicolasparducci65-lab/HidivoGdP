@@ -14,8 +14,7 @@
 // del entorno) y el token del usuario, igual que hace la propia app; no depende de la clave de
 // servicio. El 401 dice el motivo y nunca un valor: sin_credenciales, app_desactualizada (en
 // Authorization viene la clave pública y no hay sesión: una página anterior a la v67),
-// sesion_no_valida (con lo que respondió Auth) o clave_no_valida. TEMPORAL, para el canario: las
-// respuestas a un admin global llevan `diagnostico_sesion` (ver diagnosticoSesion).
+// sesion_no_valida (con lo que respondió Auth) o clave_no_valida.
 //
 // Límites: título de 120 caracteres, cuerpo de 300, etiqueta de una lista cerrada y enlace solo a
 // pantallas de la app. La respuesta no lleva direcciones de suscripción.
@@ -195,21 +194,6 @@ function textoDelRechazo(motivo: string): string {
     : 'No autorizado';
 }
 
-// TEMPORAL, para el canario: dice, SIN ningún valor, con qué se validó la sesión, qué clave de
-// servicio usa la función y qué responde Auth cuando se le pregunta por esa misma sesión con cada
-// clave de servicio del entorno (la antigua y la nueva), que es lo que Supabase no documenta.
-// Solo se calcula cuando avisa un admin global. Se quita después del canario.
-async function diagnosticoSesion(req: Request, validadaCon: string): Promise<Record<string, unknown>> {
-  const token = (req.headers.get('Authorization') || '').replace(/^Bearer(\s+|$)/i, '').trim();
-  const s = await servicio();
-  const d: Record<string, unknown> = { validada_con: validadaCon, clave_de_servicio: s ? s.origen : 'ninguna' };
-  for (const c of clavesDeServicio()) {
-    const r = await preguntarASesion(createClient(Deno.env.get('SUPABASE_URL')!, c.clave, OPCIONES_CLIENTE), token);
-    d['sesion_con_clave_' + c.origen] = r.detalle;
-  }
-  return d;
-}
-
 // Roles de proyecto que tienen en la app las pantallas desde las que se avisa.
 const ROLES_QUE_AVISAN = ['fiscalizador', 'residente'];
 
@@ -277,9 +261,6 @@ Deno.serve(async (req) => {
     if (quien.tipo === 'nadie') {
       return json({ error: textoDelRechazo(quien.motivo), motivo: quien.motivo, ...(quien.detalle ? { detalle: quien.detalle } : {}) }, 401);
     }
-    // TEMPORAL: diagnóstico de la sesión (ver diagnosticoSesion); va en las respuestas al admin
-    let diagnostico: Record<string, unknown> | null = null;
-    const conDiagnostico = () => (diagnostico ? { diagnostico_sesion: diagnostico } : {});
 
     // deno-lint-ignore no-explicit-any
     let pedido: any = null;
@@ -305,14 +286,13 @@ Deno.serve(async (req) => {
       if (!rol) {
         return json({ error: 'No autorizado: no puedes enviar avisos de este proyecto', motivo: 'sin_permiso_en_el_proyecto' }, 403);
       }
-      if (rol === 'admin') diagnostico = await diagnosticoSesion(req, quien.validadaCon);
       // Los residentes de ESE proyecto menos quien avisa: la lista que mande la app no cuenta
       const { data: residentes, error: errRes } = await sb.from('proyecto_miembros')
         .select('usuario_id').eq('proyecto_id', proyectoId).eq('rol', 'residente');
       if (errRes) throw new Error('No se pudo leer los residentes del proyecto');
       const ids: string[] = (residentes || []).map((m: { usuario_id: string }) => m.usuario_id);
       usuarioIds = [...new Set(ids)].filter(id => id && id !== quien.userId);
-      if (!usuarioIds.length) return json({ ok: true, mensaje: 'Sin destinatarios', enviados: 0, ...conDiagnostico() });
+      if (!usuarioIds.length) return json({ ok: true, mensaje: 'Sin destinatarios', enviados: 0 });
     }
 
     const VAPID_PUBLIC_KEY = Deno.env.get('VAPID_PUBLIC_KEY');
@@ -323,7 +303,7 @@ Deno.serve(async (req) => {
     const { data: subs, error: errSubs } = await sb.from('push_subscripciones')
       .select('endpoint, p256dh, auth').in('usuario_id', usuarioIds);
     if (errSubs) throw new Error('No se pudo leer las suscripciones');
-    if (!subs || !subs.length) return json({ ok: true, mensaje: 'Sin suscripciones activas para estos usuarios', enviados: 0, ...conDiagnostico() });
+    if (!subs || !subs.length) return json({ ok: true, mensaje: 'Sin suscripciones activas para estos usuarios', enviados: 0 });
 
     const payload = JSON.stringify({ titulo, cuerpo, url, tag });
 
@@ -349,7 +329,7 @@ Deno.serve(async (req) => {
     }
 
     // Sin direcciones de suscripción: de cada fallo solo sale el código
-    return json({ ok: true, enviados, total: subs.length, errores, limpiadas: endpointsInvalidos.length, ...conDiagnostico() });
+    return json({ ok: true, enviados, total: subs.length, errores, limpiadas: endpointsInvalidos.length });
 
   } catch (err) {
     console.error('enviar-push:', (err as Error).message);

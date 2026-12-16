@@ -47,8 +47,6 @@ const nadaEnviado = (f, que) => { igual(f.estado.pushes.length, 0, que + ': push
 const tablasLeidas = f => [...new Set(f.estado.lecturas.map(l => l.tabla))].sort();
 const clavesDeLectura = f => [...new Set(f.estado.lecturas.map(l => l.conClave))];
 const destinos = f => f.slug === 'enviar-push' ? f.estado.pushes.map(p => p.endpoint.replace('https://push.zzz.test/', '')) : f.estado.correos.map(c => c.cuerpo.to.replace('@zzz.test', ''));
-// El diagnóstico temporal va solo en las respuestas al admin: se quita para comparar el resto
-const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = cuerpo || {}; return resto; };
 
 (async () => {
   console.log('avisos-funciones.test.js');
@@ -203,22 +201,19 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
     }
   });
 
-  await prueba('diagnóstico temporal: solo en las respuestas al admin global, con estados y sin ningún valor', async () => {
+  await prueba('sin el diagnóstico temporal del canario: ninguna respuesta lo lleva, tampoco las del admin global', async () => {
     for(const slug of FUNCIONES){
-      const diag = async (u, opciones) => (await montar(slug, opciones).invocar({ cabeceras: deLaApp(u), cuerpo: PEDIDO[slug]() })).cuerpo.diagnostico_sesion;
-      igual(await diag('admin'), { validada_con: 'clave_publica', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok', sesion_con_clave_nueva: 'auth 401' }, slug + ': si Auth rechaza sesión + clave secreta');
-      igual(await diag('admin', { sesionConClaveSecreta: 'acepta' }), { validada_con: 'clave_publica', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok', sesion_con_clave_nueva: 'ok' }, slug + ': si la acepta');
-      igual(await diag('admin', { env: { SUPABASE_SECRET_KEYS: undefined } }), { validada_con: 'clave_publica', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok' }, slug + ': sin clave secreta nueva en el entorno');
-      igual(await diag('admin', { clavesValidas: [CLAVE_NUEVA] }), { validada_con: 'clave_publica', clave_de_servicio: 'nueva', sesion_con_clave_antigua: 'auth 401', sesion_con_clave_nueva: 'auth 401' }, slug + ': con las antiguas retiradas');
-      // Sin ninguna clave pública (ni en la petición ni en el entorno) la sesión se valida con el cliente de servicio, y el diagnóstico lo dice
-      const sinPublicas = await montar(slug, { env: { SUPABASE_PUBLISHABLE_KEYS: undefined, SUPABASE_ANON_KEY: undefined } }).invocar({ cabeceras: { Authorization: 'Bearer ' + TOKEN.admin }, cuerpo: PEDIDO[slug]() });
-      igual(sinPublicas.cuerpo.diagnostico_sesion, { validada_con: 'clave_de_servicio', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok', sesion_con_clave_nueva: 'auth 401' }, slug + ': validada con el cliente de servicio');
-      for(const u of ['fis', 'res1', 'adminEmp']) igual(await diag(u), undefined, slug + ', ' + u + ': sin diagnóstico');
+      for(const u of ['admin', 'fis', 'res1', 'adminEmp']){
+        const r = await montar(slug).invocar({ cabeceras: deLaApp(u), cuerpo: PEDIDO[slug]() });
+        igual([r.status, 'diagnostico_sesion' in r.cuerpo], [200, false], slug + ', ' + u);
+      }
       const servicio = await montar(slug).invocar({ cabeceras: deOtraFuncion(), cuerpo: slug === 'enviar-push' ? { usuarioIds: [ID.res1], titulo: 'ZZZ' } : PEDIDO[slug]() });
-      igual([servicio.status, 'diagnostico_sesion' in servicio.cuerpo], [200, false], slug + ': a otra función, sin diagnóstico');
-      // Está en todas las respuestas 200 del admin, también en las que no envían nada
+      igual([servicio.status, 'diagnostico_sesion' in servicio.cuerpo], [200, false], slug + ': a otra función');
       const sinDest = await montar(slug).invocar({ cabeceras: deLaApp('admin'), cuerpo: PEDIDO[slug]({ proyectoId: ID.p3 }) });
-      assert(sinDest.status === 200 && sinDest.cuerpo.enviados === 0 && sinDest.cuerpo.diagnostico_sesion.validada_con === 'clave_publica', slug + ': en la respuesta sin destinatarios: ' + sinDest.texto);
+      igual([sinDest.status, sinDest.cuerpo.enviados, 'diagnostico_sesion' in sinDest.cuerpo], [200, 0, false], slug + ': en la respuesta sin destinatarios');
+      // Sin ninguna clave pública (ni en la petición ni en el entorno) la sesión se sigue validando, con el cliente de servicio
+      const sinPublicas = await montar(slug, { env: { SUPABASE_PUBLISHABLE_KEYS: undefined, SUPABASE_ANON_KEY: undefined } }).invocar({ cabeceras: { Authorization: 'Bearer ' + TOKEN.admin }, cuerpo: PEDIDO[slug]() });
+      igual([sinPublicas.status, 'diagnostico_sesion' in sinPublicas.cuerpo], [200, false], slug + ': validada con el cliente de servicio');
     }
   });
 
@@ -429,7 +424,7 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
     for(const [u, proyecto, estado, cuerpo] of casos){
       const h = montar('notificar-observacion');
       const rh = await h.invocar({ cabeceras: deLaApp(u), cuerpo: PEDIDO['notificar-observacion']({ proyectoId: ID[proyecto] }) });
-      igual([rh.status, sinDiagnostico(rh.cuerpo)], [estado, cuerpo], u + ' en ' + proyecto);
+      igual([rh.status, rh.cuerpo], [estado, cuerpo], u + ' en ' + proyecto);
       nadaEnviado(h, u + ' en ' + proyecto);
     }
     const sinResend = montar('notificar-observacion', { env: { RESEND_API_KEY: undefined } });
@@ -531,7 +526,7 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
       const codigo = sinComentarios(leer(rutaFuncion(slug)));
       assert(!/Deno\.env\.get\(['"]SERVICE_ROLE_KEY['"]\)/.test(codigo), slug + ': sigue leyendo el secreto manual SERVICE_ROLE_KEY');
       assert(!/supabase\.co/.test(codigo), slug + ': lleva escrita la dirección del proyecto');
-      igual((codigo.match(/req\.headers\.get\(/g) || []).length, 3, slug + ': solo se leen Authorization y apikey (y Authorization otra vez en el diagnóstico temporal)');
+      igual((codigo.match(/req\.headers\.get\(/g) || []).length, 2, slug + ': solo se leen Authorization y apikey');
       assert(/const quien = await quienLlama\(req, sb\);\s+if \(quien\.tipo === 'nadie'\) \{\s+return json\(\{ error: textoDelRechazo\(quien\.motivo\), motivo: quien\.motivo, \.\.\.\(quien\.detalle \? \{ detalle: quien\.detalle \} : \{\}\) \}, 401\);/.test(codigo), slug + ': el control va antes de leer el cuerpo');
       assert(codigo.indexOf('await quienLlama(req, sb)') < codigo.indexOf('await req.json()'), slug + ': el cuerpo se lee después del control');
     }
@@ -548,8 +543,8 @@ const sinDiagnostico = cuerpo => { const { diagnostico_sesion: _d, ...resto } = 
     igual(pasos.map(p => decidir.indexOf(p)).slice().sort((a, b) => a - b), pasos.map(p => decidir.indexOf(p)), 'y en este orden: sesión, clave de servicio, app desactualizada, rechazo general');
     const esPublica = sinComentarios(quien).slice(sinComentarios(quien).indexOf('function esClavePublica'), sinComentarios(quien).indexOf('async function preguntarASesion'));
     assert(!/await|createClient|\.rpc\(|\.from\(|getUser/.test(esPublica), 'esClavePublica no pregunta a Auth ni a la base');
-    // El diagnóstico es temporal y está marcado para quitarlo
-    assert(/\/\/ TEMPORAL, para el canario: dice, SIN ningún valor,/.test(quien) && /Se quita después del canario\./.test(quien) && /if \(rol === 'admin'\) diagnostico = await diagnosticoSesion\(req, quien\.validadaCon\);/.test(sinComentarios(leer(rutaFuncion('enviar-push')))), 'diagnóstico temporal marcado y solo para el admin');
+    // El diagnóstico temporal del canario se quitó el 15-dic-2026: no queda rastro en el código
+    for(const slug of FUNCIONES) assert(!/diagn[oó]stico/i.test(leer(rutaFuncion(slug))), slug + ': sigue nombrando el diagnóstico temporal');
     const resumenCartera = sinComentarios(leer(rutaFuncion('resumen-cartera')));
     assert(!/SUPABASE_ANON_KEY/.test(resumenCartera), 'resumen-cartera sigue leyendo SUPABASE_ANON_KEY');
     assert(resumenCartera.includes("headers: { 'Content-Type': 'application/json', 'apikey': s.clave, 'Authorization': `Bearer ${s.clave}` },"), 'resumen-cartera llama a enviar-push con la clave de servicio en apikey y como Bearer');

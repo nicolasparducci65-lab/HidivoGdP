@@ -250,7 +250,7 @@ const ordenadas = o => Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k
     };
     // El entorno de producción (las cuatro claves: es el entorno por defecto del arnés) y el caso
     // desfavorable: Auth rechaza el token de un usuario cuando quien pregunta lleva la clave
-    // secreta nueva. No se sabe si Supabase lo hace: lo dirá el diagnóstico temporal del canario.
+    // secreta nueva. No se sabe si Supabase lo hace: en el canario del 15-dic-2026 Auth la aceptó con la clave de SUPABASE_SERVICE_ROLE_KEY; con la de SUPABASE_SECRET_KEYS no se ha visto.
     const DESFAVORABLE = { sesionConClaveSecreta: 'rechaza' };
     const ESPERADO = { admin: { correos: ['res1', 'res2'], pushes: ['res1', 'res2-a', 'res2-b'] }, res1: { correos: ['res2'], pushes: ['res2-a', 'res2-b'] } };
 
@@ -276,10 +276,9 @@ const ordenadas = o => Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k
       // y las tablas se leen con la clave de servicio de siempre, nunca con la pública
       igual([...new Set(ahora.push.estado.lecturas.concat(ahora.correo.estado.lecturas).map(l => l.conClave))], [CLAVE_ANTIGUA], usuario + ', ahora: clave de las lecturas');
     }
-    // Solo el admin global recibe el diagnóstico temporal, que dice lo que pasa con cada clave sin ningún valor
+    // El diagnóstico temporal del canario se quitó: ni el admin global lo recibe
     const admin = await avisar('admin', DESFAVORABLE), residente = await avisar('res1', DESFAVORABLE);
-    for(const r of admin.respuestas) igual(r.cuerpo.diagnostico_sesion, { validada_con: 'clave_publica', clave_de_servicio: 'antigua', sesion_con_clave_antigua: 'ok', sesion_con_clave_nueva: 'auth 401' }, 'admin: diagnóstico');
-    for(const r of residente.respuestas) assert(!('diagnostico_sesion' in r.cuerpo), 'el residente no recibe diagnóstico: ' + JSON.stringify(r.cuerpo));
+    for(const r of admin.respuestas.concat(residente.respuestas)) assert(!('diagnostico_sesion' in r.cuerpo), 'sin diagnóstico: ' + JSON.stringify(r.cuerpo));
 
     // Si Auth aceptara el token de un usuario junto a la clave secreta (lo que daba por hecho el
     // doble de Auth de las pruebas del 3-dic), el código del 4-dic también avisaría.

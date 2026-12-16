@@ -15,8 +15,7 @@
 // del entorno) y el token del usuario, igual que hace la propia app; no depende de la clave de
 // servicio. El 401 dice el motivo y nunca un valor: sin_credenciales, app_desactualizada (en
 // Authorization viene la clave pública y no hay sesión: una página anterior a la v67),
-// sesion_no_valida (con lo que respondió Auth) o clave_no_valida. TEMPORAL, para el canario: las
-// respuestas a un admin global llevan `diagnostico_sesion` (ver diagnosticoSesion).
+// sesion_no_valida (con lo que respondió Auth) o clave_no_valida.
 //
 // Límites: `tipo` de una lista cerrada, título de 150 caracteres, mensaje de 1.000 y número de
 // 20. Todo lo que llega se escapa antes de meterlo en el HTML del correo. La respuesta no lleva
@@ -196,21 +195,6 @@ function textoDelRechazo(motivo: string): string {
     : 'No autorizado';
 }
 
-// TEMPORAL, para el canario: dice, SIN ningún valor, con qué se validó la sesión, qué clave de
-// servicio usa la función y qué responde Auth cuando se le pregunta por esa misma sesión con cada
-// clave de servicio del entorno (la antigua y la nueva), que es lo que Supabase no documenta.
-// Solo se calcula cuando avisa un admin global. Se quita después del canario.
-async function diagnosticoSesion(req: Request, validadaCon: string): Promise<Record<string, unknown>> {
-  const token = (req.headers.get('Authorization') || '').replace(/^Bearer(\s+|$)/i, '').trim();
-  const s = await servicio();
-  const d: Record<string, unknown> = { validada_con: validadaCon, clave_de_servicio: s ? s.origen : 'ninguna' };
-  for (const c of clavesDeServicio()) {
-    const r = await preguntarASesion(createClient(Deno.env.get('SUPABASE_URL')!, c.clave, OPCIONES_CLIENTE), token);
-    d['sesion_con_clave_' + c.origen] = r.detalle;
-  }
-  return d;
-}
-
 // Roles de proyecto que tienen en la app las pantallas desde las que se avisa.
 const ROLES_QUE_AVISAN = ['fiscalizador', 'residente'];
 
@@ -298,9 +282,6 @@ Deno.serve(async (req) => {
     if (quien.tipo === 'nadie') {
       return json({ error: textoDelRechazo(quien.motivo), motivo: quien.motivo, ...(quien.detalle ? { detalle: quien.detalle } : {}) }, 401);
     }
-    // TEMPORAL: diagnóstico de la sesión (ver diagnosticoSesion); va en las respuestas al admin
-    let diagnostico: Record<string, unknown> | null = null;
-    const conDiagnostico = () => (diagnostico ? { diagnostico_sesion: diagnostico } : {});
 
     // deno-lint-ignore no-explicit-any
     let pedido: any = null;
@@ -320,7 +301,6 @@ Deno.serve(async (req) => {
       if (!rol) {
         return json({ error: 'No autorizado: no puedes enviar avisos de este proyecto', motivo: 'sin_permiso_en_el_proyecto' }, 403);
       }
-      if (rol === 'admin') diagnostico = await diagnosticoSesion(req, quien.validadaCon);
     }
 
     const mensaje = texto(pedido.mensaje, 1000, true);
@@ -332,17 +312,17 @@ Deno.serve(async (req) => {
     // 1. Nombre del proyecto
     const { data: proyecto, error: errProy } = await sb.from('proyectos').select('id, nombre').eq('id', proyectoId).maybeSingle();
     if (errProy) throw new Error('No se pudo leer el proyecto');
-    if (!proyecto) return json({ ok: true, mensaje: 'Proyecto no encontrado', enviados: 0, ...conDiagnostico() });
+    if (!proyecto) return json({ ok: true, mensaje: 'Proyecto no encontrado', enviados: 0 });
 
     // 2. Miembros con rol 'residente' en ese proyecto, menos quien avisa
     const { data: miembros, error: errMiembros } = await sb.from('proyecto_miembros')
       .select('usuario_id').eq('proyecto_id', proyectoId).eq('rol', 'residente');
     if (errMiembros) throw new Error('No se pudo leer los residentes del proyecto');
-    if (!miembros || !miembros.length) return json({ ok: true, mensaje: 'Sin residentes asignados', enviados: 0, ...conDiagnostico() });
+    if (!miembros || !miembros.length) return json({ ok: true, mensaje: 'Sin residentes asignados', enviados: 0 });
 
     const ids: string[] = miembros.map((m: { usuario_id: string }) => m.usuario_id);
     const idsResidentes = [...new Set(ids)].filter(id => id && id !== autorId);
-    if (!idsResidentes.length) return json({ ok: true, mensaje: 'Sin destinatarios (autor es el unico residente)', enviados: 0, ...conDiagnostico() });
+    if (!idsResidentes.length) return json({ ok: true, mensaje: 'Sin destinatarios (autor es el unico residente)', enviados: 0 });
 
     // 3. Correos y nombres de esos residentes
     const { data: perfiles, error: errPerfiles } = await sb.from('perfiles').select('id, email, nombre').in('id', idsResidentes);
@@ -411,7 +391,7 @@ Deno.serve(async (req) => {
       else errores.push(`Resend ${resp.status}`);
     }
 
-    return json({ ok: true, enviados, total: (perfiles || []).length, errores, ...conDiagnostico() });
+    return json({ ok: true, enviados, total: (perfiles || []).length, errores });
 
   } catch (err) {
     console.error('notificar-observacion:', (err as Error).message);
