@@ -88,6 +88,9 @@ async function servicio() {
 }
 // ── FIN clave de servicio ──
 
+// Si el primer intento de la llamada al modelo tardó más que esto no se reintenta.
+const REINTENTO_TOPE_MS = 30000;
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -169,37 +172,45 @@ Deno.serve(async (req) => {
       '\n\n=====================\nHISTORIAL DEL PROYECTO\n=====================\n' + L.join('\n') +
       '\n\n=====================\nDICTADO DEL FISCALIZADOR\n=====================\n' + String(texto_dictado).trim();
 
-    const resp = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: 'claude-sonnet-5',
-        max_tokens: 1500,
-        messages: [{ role: 'user', content: contenido }]
-      })
-    });
+    // Si la respuesta no se puede leer (JSON cortado por max_tokens, mal formado o vacío) se pide
+    // UNA vez más, salvo que el primer intento ya haya tardado más de REINTENTO_TOPE_MS.
+    const inicio = Date.now();
+    // deno-lint-ignore no-explicit-any
+    let resultado: any = null;
+    for (let intento = 1; intento <= 2 && !resultado; intento++) {
+      const resp = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5',
+          max_tokens: 1500,
+          messages: [{ role: 'user', content: contenido }]
+        })
+      });
 
-    if (!resp.ok) {
-      const detalle = await resp.text();
-      console.error('procesar-observacion-voz: error Anthropic', resp.status, detalle);
-      return json({ error: `Error del servicio de IA (${resp.status})` }, 502);
+      if (!resp.ok) {
+        const detalle = await resp.text();
+        console.error('procesar-observacion-voz: error Anthropic', resp.status, detalle.slice(0, 300));
+        return json({ error: `Error del servicio de IA (${resp.status})` }, 502);
+      }
+
+      const data = await resp.json();
+      if (data.stop_reason === 'refusal') return json({ error: 'El modelo declinó procesar este dictado.' }, 422);
+
+      const texto = (data.content || [])
+        .filter((b: { type: string }) => b.type === 'text')
+        .map((b: { text: string }) => b.text).join('\n').trim();
+
+      const leido = leerJSONDelModelo(texto);
+      if (leido.ok) { resultado = leido.datos; break; }
+      // Al registro va la FORMA de la respuesta, nunca su contenido (es el dictado y el historial)
+      console.error(`procesar-observacion-voz: respuesta del modelo no legible (intento ${intento} de 2): ${leido.motivo}; ${formaDeLaRespuesta(data, texto)}`);
+      if (intento === 1 && Date.now() - inicio > REINTENTO_TOPE_MS) {
+        console.error('procesar-observacion-voz: no se reintenta, el primer intento tardó demasiado');
+        break;
+      }
     }
-
-    const data = await resp.json();
-    if (data.stop_reason === 'refusal') return json({ error: 'El modelo declinó procesar este dictado.' }, 422);
-
-    const texto = (data.content || [])
-      .filter((b: { type: string }) => b.type === 'text')
-      .map((b: { text: string }) => b.text).join('\n').trim();
-    if (!texto) return json({ error: 'El modelo no devolvió contenido' }, 500);
-
-    let resultado;
-    try {
-      resultado = JSON.parse(limpiarJSON(texto));
-    } catch (_e) {
-      console.error('procesar-observacion-voz: JSON inválido', texto.slice(0, 400));
-      return json({ error: 'La respuesta del modelo no fue un JSON válido' }, 500);
-    }
+    if (!resultado) return json({ error: 'La respuesta del modelo no fue un JSON válido. Vuelve a intentarlo.' }, 502);
 
     return json({
       titulo: String(resultado.titulo || '').trim(),
@@ -250,12 +261,49 @@ async function esAdminDeEmpresaDelProyecto(
   }
 }
 
-// Quita fences de markdown y recorta a las llaves externas del objeto JSON
+// ── INICIO JSON del modelo (bloque idéntico en extraer-contrato y procesar-observacion-voz) ──
+// El modelo debe responder con un único objeto JSON, pero a veces lo envuelve en un bloque de
+// código (```json … ```), le pone texto alrededor o no llega a terminarlo (respuesta cortada por
+// max_tokens). limpiarJSON se queda con lo que hay entre la primera «{» y la última «}», así que
+// el envoltorio y el texto de alrededor no estorban; lo que no tiene arreglo es un JSON cortado o
+// mal formado, y para eso quien llama vuelve a pedirlo una vez.
 function limpiarJSON(t: string): string {
-  let s = t.trim();
-  s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  let s = String(t ?? '').replace(/^\uFEFF/, '').trim();
+  // Quitar ```json ... ``` o ``` ... ```
+  s = s.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
+  // Recortar a las llaves externas por si quedó texto envolvente
   const ini = s.indexOf('{');
   const fin = s.lastIndexOf('}');
   if (ini >= 0 && fin > ini) s = s.substring(ini, fin + 1);
   return s;
 }
+
+// Lee el objeto JSON de la respuesta del modelo. Devuelve los datos, o el motivo por el que no se
+// pudo (sin ningún trozo del texto: puede llevar datos del contrato o del dictado).
+// deno-lint-ignore no-explicit-any
+function leerJSONDelModelo(texto: string): { ok: true; datos: any } | { ok: false; motivo: string } {
+  const limpio = limpiarJSON(texto);
+  if (!limpio) return { ok: false, motivo: 'respuesta vacía' };
+  try {
+    const datos = JSON.parse(limpio);
+    if (!datos || typeof datos !== 'object' || Array.isArray(datos)) return { ok: false, motivo: 'el JSON no es un objeto' };
+    return { ok: true, datos };
+  } catch (_e) {
+    return { ok: false, motivo: 'JSON no válido' };
+  }
+}
+
+// Qué devolvió el modelo, para el registro, SIN su contenido: por qué paró, cuánto escribió y qué
+// forma tiene. «max_tokens» en stop_reason quiere decir que la respuesta salió cortada.
+// deno-lint-ignore no-explicit-any
+function formaDeLaRespuesta(data: any, texto: string): string {
+  const t = String(texto ?? '').trim();
+  return [
+    'stop_reason=' + String(data?.stop_reason ?? 'desconocido'),
+    'tokens de salida=' + String(data?.usage?.output_tokens ?? 'desconocido'),
+    'caracteres=' + t.length,
+    'empieza con bloque de código=' + (t.startsWith('```') ? 'sí' : 'no'),
+    'termina en llave o cierre de bloque=' + (/[}]\s*(```)?$/.test(t) ? 'sí' : 'no')
+  ].join(', ');
+}
+// ── FIN JSON del modelo ──
