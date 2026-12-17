@@ -23,9 +23,11 @@ const FUENTE_JS = stripTypeScriptTypes(FUENTE_TS)
 const ADMIN = 'u-admin', RESIDENTE = 'u-residente', OTRO = 'u-otro', FANTASMA = 'u-fantasma';
 const TOKENS = { 'tok-admin': ADMIN, 'tok-residente': RESIDENTE };
 const CLAVE_PUBLICA = 'clave-publica-de-la-app';
+// Claves de servicio sintéticas: la de SUPABASE_SERVICE_ROLE_KEY y una de SUPABASE_SECRET_KEYS con un nombre que no es «default»
+const CLAVE_SERVICIO = 'zzz-clave-de-servicio-sintetica', CLAVE_CON_NOMBRE = 'zzz-clave-secreta-con-otro-nombre';
 
 // Proyecto simulado: cuentas de Auth + perfiles. `borradas` registra cada deleteUser.
-function crearProyecto({ sinSecretos = false } = {}){
+function crearProyecto({ sinSecretos = false, env: envPropio = null, clavesValidas = [CLAVE_SERVICIO] } = {}){
   const cuentas = [
     { id: ADMIN, email: 'admin@hidivo.test' }, { id: RESIDENTE, email: 'residente@hidivo.test' },
     { id: OTRO, email: 'Otro@hidivo.test' }, { id: FANTASMA, email: 'fantasma@hidivo.test' },
@@ -40,11 +42,14 @@ function crearProyecto({ sinSecretos = false } = {}){
         listUsers: async ({ page, perPage }) => { listados.push(page); return { data: { users: cuentas.slice((page - 1) * perPage, page * perPage) }, error: null }; },
       },
     },
+    // public.llamada_de_servicio(): solo dice 'ok' al cliente creado con una clave que la base reconoce como de servicio
+    rpc: null,
     from: tabla => ({ select: () => ({ eq: (col, v) => ({ maybeSingle: async () => ({ data: tabla === 'perfiles' ? (perfiles.find(p => p[col] === v) || null) : null, error: null }) }) }) }),
   };
-  const env = sinSecretos ? {} : { SUPABASE_URL: 'https://proyecto.test', SUPABASE_SERVICE_ROLE_KEY: 'clave-de-servicio' };
+  const env = envPropio || (sinSecretos ? {} : { SUPABASE_URL: 'https://proyecto.test', SUPABASE_SERVICE_ROLE_KEY: CLAVE_SERVICIO });
+  const envLeidas = [], clavesDeCliente = [];
   const ctx = { Request, Response, JSON, console, Promise, Error, globalThis: null,
-    createClient: () => cliente, Deno: { env: { get: k => env[k] }, serve(){} } };
+    createClient: (url, clave) => { clavesDeCliente.push(clave); return { ...cliente, rpc: async nombre => (nombre === 'llamada_de_servicio' && clavesValidas.includes(clave) ? { data: 'ok', error: null } : { data: null, error: { code: '42501', message: 'permission denied' } }) }; }, Deno: { env: { get: k => { envLeidas.push(k); return env[k]; } }, serve(){} } };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(FUENTE_JS, ctx, { filename: 'bright-handler.js' });
@@ -54,7 +59,7 @@ function crearProyecto({ sinSecretos = false } = {}){
       body: metodo === 'POST' ? (typeof cuerpo === 'string' ? cuerpo : JSON.stringify(cuerpo)) : undefined }));
     return { status: resp.status, cors: resp.headers.get('Access-Control-Allow-Origin'), cuerpo: await resp.json().catch(() => null) };
   };
-  return { llamar, borradas, listados };
+  return { llamar, borradas, listados, envLeidas, clavesDeCliente };
 }
 
 // ── 2. Los llamadores de la app ─────────────────────────────────────────────
@@ -127,6 +132,19 @@ function crearApp({ sesion = { access_token: 'tok-admin', user: { id: ADMIN } },
     assert(otra.cors === 'https://nicolasparducci65-lab.github.io' && !/Allow-Origin': '\*'/.test(FUENTE_TS), 'CORS: ' + otra.cors);
     const roto = await crearProyecto({ sinSecretos: true }).llamar({ accion: 'eliminarUsuario', userId: OTRO }, 'tok-admin');
     assert(roto.status === 500, 'sin secretos: ' + roto.status);
+    // El secreto manual SERVICE_ROLE_KEY ya no se lee: ni como reserva, aunque sea el único que haya
+    assert(p.envLeidas.length > 0 && !p.envLeidas.includes('SERVICE_ROLE_KEY') && p.clavesDeCliente.every(c => c === CLAVE_SERVICIO), 'variables leídas: ' + [...new Set(p.envLeidas)]);
+    const soloManual = crearProyecto({ env: { SUPABASE_URL: 'https://proyecto.test', SERVICE_ROLE_KEY: 'zzz-secreto-manual' } });
+    const rm = await soloManual.llamar({ accion: 'eliminarUsuario', userId: OTRO }, 'tok-admin');
+    assert(rm.status === 500 && /^Función sin clave de servicio/.test(rm.cuerpo.error) && soloManual.borradas.length === 0 && soloManual.clavesDeCliente.length === 0 && !soloManual.envLeidas.includes('SERVICE_ROLE_KEY'), 'solo con el secreto manual: ' + rm.status + ' ' + JSON.stringify(rm.cuerpo));
+    // Sin SUPABASE_SERVICE_ROLE_KEY usa la clave de SUPABASE_SECRET_KEYS aunque no se llame «default»; si la base no reconoce ninguna, 500 claro y no se borra nada
+    const conNombre = crearProyecto({ env: { SUPABASE_URL: 'https://proyecto.test', SUPABASE_SECRET_KEYS: JSON.stringify({ zzz_otro_nombre: CLAVE_CON_NOMBRE }) }, clavesValidas: [CLAVE_CON_NOMBRE] });
+    const rn = await conNombre.llamar({ accion: 'eliminarUsuario', userId: OTRO }, 'tok-admin');
+    assert(rn.status === 200 && conNombre.borradas.join() === OTRO && conNombre.clavesDeCliente.every(c => c === CLAVE_CON_NOMBRE), 'con la clave de SUPABASE_SECRET_KEYS: ' + rn.status + ' ' + JSON.stringify(rn.cuerpo));
+    const retirada = crearProyecto({ clavesValidas: [] });
+    const rr = await retirada.llamar({ accion: 'eliminarUsuario', userId: OTRO }, 'tok-admin');
+    assert(rr.status === 500 && /^Función sin clave de servicio/.test(rr.cuerpo.error) && retirada.borradas.length === 0, 'clave que la base ya no reconoce: ' + rr.status);
+    assert(!/Deno\.env\.get\(['"]SERVICE_ROLE_KEY['"]\)/.test(FUENTE_TS), 'la función sigue leyendo el secreto manual SERVICE_ROLE_KEY');
     // El permiso se comprueba ANTES de leer el cuerpo y antes de cualquier operación de administración
     const iAuth = FUENTE_TS.indexOf("perfil?.rol !== 'admin'"), iAdmin = FUENTE_TS.indexOf('sb.auth.admin.');
     assert(iAuth > 0 && iAdmin > iAuth, 'orden: permiso antes que auth.admin');

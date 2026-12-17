@@ -36,25 +36,33 @@ const corsHeaders = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
 
-// ── INICIO clave de servicio (bloque idéntico en resumen-cartera, enviar-push y notificar-observacion) ──
-// Supabase retira a principios de 2027 las claves antiguas (anon y service_role). La función
-// prueba primero la clave de servicio antigua (SUPABASE_SERVICE_ROLE_KEY), que es la que usan hoy
-// todas las funciones del proyecto, y después la secreta nueva (SUPABASE_SECRET_KEYS: un JSON
-// {nombre: clave}; se usa «default»), y se queda con la primera que la base reconoce como de
-// servicio: la que puede ejecutar public.llamada_de_servicio() (migración 20261203). No se compara
-// ninguna cadena ni se mira el formato de la clave. Cuando Supabase desactive la antigua, la base
-// dejará de reconocerla y la función pasará sola a la nueva.
+// ── INICIO clave de servicio (bloque idéntico en todas las funciones) ──
+// De dónde sale la clave de servicio con la que la función lee la base. Primero la variable
+// SUPABASE_SERVICE_ROLE_KEY, si existe; después TODAS las claves de SUPABASE_SECRET_KEYS (un JSON
+// {nombre: clave}): «default» primero, si la hay, y luego las demás por nombre, porque la clave de
+// un proyecto no tiene por qué llamarse «default». Se queda con la primera que la base reconoce
+// como de servicio: la que puede ejecutar public.llamada_de_servicio() (migración 20261203). No se
+// compara ninguna cadena ni se mira el formato de la clave. «antigua» y «nueva» dicen de qué
+// VARIABLE salió la clave, no qué formato tiene. Si Supabase retira SUPABASE_SERVICE_ROLE_KEY, o
+// la base deja de reconocer su clave, la función pasa sola a las de SUPABASE_SECRET_KEYS; si no
+// queda ninguna válida, responde 500 con SIN_CLAVE_DE_SERVICIO.
 const OPCIONES_CLIENTE = { auth: { persistSession: false, autoRefreshToken: false } };
+const SIN_CLAVE_DE_SERVICIO = 'Función sin clave de servicio: la base no reconoce la de SUPABASE_SERVICE_ROLE_KEY ni ninguna de SUPABASE_SECRET_KEYS';
 
 function clavesDeServicio(): { clave: string; origen: string }[] {
   const lista: { clave: string; origen: string }[] = [];
-  const antigua = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '').trim();
-  if (antigua) lista.push({ clave: antigua, origen: 'antigua' });
+  const anadir = (valor: unknown, origen: string) => {
+    const clave = typeof valor === 'string' ? valor.trim() : '';
+    if (clave && !lista.some(c => c.clave === clave)) lista.push({ clave, origen });
+  };
+  anadir(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'), 'antigua');
   try {
     const nuevas = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || 'null');
-    const porDefecto = nuevas && typeof nuevas === 'object' ? nuevas['default'] : null;
-    if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });
-  } catch (_e) { /* variable ausente o con otro formato: queda la antigua */ }
+    if (nuevas && typeof nuevas === 'object' && !Array.isArray(nuevas)) {
+      const nombres = Object.keys(nuevas).sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a < b ? -1 : a > b ? 1 : 0));
+      for (const nombre of nombres) anadir(nuevas[nombre], 'nueva');
+    }
+  } catch (_e) { /* variable ausente o con otro formato: queda la de SUPABASE_SERVICE_ROLE_KEY */ }
   return lista;
 }
 

@@ -152,12 +152,17 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     igual([r.cuerpo.errores, r.cuerpo.clave_de_servicio], [[], 'nueva'], 'con las antiguas retiradas');
     igual(pushDe(f).map(p => p.cabeceras), [cabecerasCon(CLAVE_NUEVA)], 'push con la clave nueva');
     igual(f.servicioLlamadas, [CLAVE_SERVICIO, CLAVE_NUEVA], 'se preguntó por las dos, en orden');
-    // Ninguna clave reconocida (o la migración 20261203 sin aplicar): el resumen se entrega igual, sin push, y queda dicho
+    // La clave de SUPABASE_SECRET_KEYS no tiene por qué llamarse «default» (en producción no se llama así): sin la otra variable, se usa igual
+    f = montar({ env: { SUPABASE_SERVICE_ROLE_KEY: undefined, SUPABASE_SECRET_KEYS: JSON.stringify({ zzz_otro_nombre: CLAVE_NUEVA }) }, clavesValidas: [CLAVE_NUEVA] });
+    r = await f.invocar(delCron());
+    igual([r.status, r.cuerpo.entregados, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, 1, [], 'nueva'], 'sin SUPABASE_SERVICE_ROLE_KEY y con la clave bajo otro nombre');
+    igual([pushDe(f).map(p => p.cabeceras), f.servicioLlamadas, [...new Set(f.clientes)]], [[cabecerasCon(CLAVE_NUEVA)], [CLAVE_NUEVA], [CLAVE_NUEVA]], 'todo con la clave de SUPABASE_SECRET_KEYS');
+    // Ninguna clave reconocida (o la migración 20261203 sin aplicar): la función no puede leer la base y lo dice con un 500 claro; ni entrega ni avisa
     for(const [que, opciones] of [['ninguna clave válida', { clavesValidas: [] }], ['ninguna válida y SUPABASE_SECRET_KEYS con otro formato', { clavesValidas: [], env: { SUPABASE_SECRET_KEYS: 'zzz' } }]]){
       f = montar(opciones);
       r = await f.invocar(delCron());
-      igual([r.status, r.cuerpo.entregados, r.cuerpo.errores, r.cuerpo.clave_de_servicio], [200, 1, ['push grupo: sin clave de servicio válida'], null], que + ': respuesta');
-      igual([pushDe(f).length, f.fx.notificaciones.length], [0, 1], que + ': sin push, con la notificación guardada');
+      igual([r.status, /^Función sin clave de servicio/.test(r.cuerpo.error), Object.keys(r.cuerpo)], [500, true, ['error']], que + ': respuesta');
+      igual([pushDe(f).length, f.fx.notificaciones.length, f.rpcLlamadas.length], [0, 0, 0], que + ': sin push, sin notificación y sin llegar a validar la cabecera');
     }
     // enviar-push rechaza la llamada: queda en errores con su código
     f = montar({ push: 401 });
@@ -217,7 +222,8 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     assert(conCodigo.consola[0].includes('PGRST202'), 'el registro dice el código del error: ' + conCodigo.consola[0]);
     const sinRpc = montar({ rpc: null });
     const r = await sinRpc.invocar(delCron());
-    igual(r.status, 401, 'cliente sin rpc: estado HTTP'); igual(r.cuerpo.motivo, 'error_rpc', 'cliente sin rpc: motivo');
+    // Un cliente sin rpc no puede ni comprobar su clave de servicio: 500 claro, nunca un resumen
+    igual([r.status, /^Función sin clave de servicio/.test(r.cuerpo.error), sinRpc.fx.notificaciones.length], [500, true, 0], 'cliente sin rpc');
   });
 
   await prueba('«Generar ahora»: admin con su sesión y sin cabecera → 200 como antes, sin llamar a la función SQL', async () => {
@@ -228,7 +234,7 @@ const deLaApp = token => ({ 'Content-Type': 'application/json', apikey: CLAVE_PU
     igual(f.rpcLlamadas, [], 'sin cabecera no se llama a la función SQL'); igual(f.authLlamadas, ['tok-admin'], 'se valida el token de la sesión');
     igual(f.fx.notificaciones.length, 1, 'notificación guardada');
     // Aunque la función SQL no exista o Vault no se pueda leer, el admin sigue pudiendo
-    for(const rpc of [null, () => ({ data: null, error: { code: 'PGRST202', message: 'no existe' } }), () => ({ data: 'sin_vault', error: null })]){
+    for(const rpc of [() => ({ data: null, error: { code: 'PGRST202', message: 'no existe' } }), () => ({ data: 'sin_vault', error: null })]){
       const g = montar({ rpc });
       igual((await g.invocar(deLaApp('tok-admin'))).status, 200, 'admin con la función SQL rota: estado HTTP');
       igual(g.rpcLlamadas.length, 0, 'y ni la llama');

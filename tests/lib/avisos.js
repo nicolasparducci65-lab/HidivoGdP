@@ -185,8 +185,8 @@ function montarFuncion(slug, { fx = fixture(), env = {}, clavesValidas = [CLAVE_
 // usa (montarFuncion con `alterar: comoEl4Dic`) para comprobar que, si Auth rechazara la sesión
 // preguntada con una clave secreta, aquel código no avisaría y el de hoy sí.
 const COMO_EL_4_DIC = [
-  ["if (typeof porDefecto === 'string' && porDefecto.trim()) lista.push({ clave: porDefecto.trim(), origen: 'nueva' });",
-   "if (typeof porDefecto === 'string' && porDefecto.trim()) lista.unshift({ clave: porDefecto.trim(), origen: 'nueva' });"],
+  ['/* variable ausente o con otro formato: queda la de SUPABASE_SERVICE_ROLE_KEY */ }',
+   '/* variable ausente o con otro formato: queda la de SUPABASE_SERVICE_ROLE_KEY */ } lista.reverse();'],
   ['for (const clave of clavesPublicas(apikey)) {', 'for (const clave of ([] as string[])) {']
 ];
 function comoEl4Dic(fuente){
