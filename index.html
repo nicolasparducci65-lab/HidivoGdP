@@ -1068,7 +1068,8 @@
 </div>
 
 <!-- MODAL RESUMEN EJECUTIVO (borrador IA, editable por el fiscalizador) -->
-<div class="modal-overlay" id="modalResumenIA" style="z-index:1200">
+<!-- z-index por encima de .modal-overlay (9000): esta ventana se abre con «Generar Reporte» todavía abierta y debe quedar delante -->
+<div class="modal-overlay" id="modalResumenIA" style="z-index:9100">
   <div class="modal" style="width:680px;max-width:98vw;max-height:92vh">
     <div class="modal-header">
       <div class="modal-title">✨ Resumen ejecutivo — revisar y aprobar</div>
@@ -2901,7 +2902,7 @@ function toggleMenuUsuario(ev){
 // pestaña, porque puede ir por delante de la página. Una pestaña abierta desde antes de una
 // publicación sigue ejecutando el código viejo: el 4-dic-2026 una que seguía con la v66, con la
 // v67 ya publicada, mandó sus avisos sin sesión.
-const VERSION_APP = 69;
+const VERSION_APP = 70;
 const VERSION_CADA_MS = 15 * 60 * 1000;     // cada cuánto se pregunta si hay una versión nueva
 const VERSION_SEPARACION_MS = 60 * 1000;    // nunca más seguido que esto, salvo que se fuerce
 const VERSION_ESPERA_RECARGA_MS = 8000;     // lo más que «Recargar» espera a la red antes de recargar
@@ -3816,6 +3817,14 @@ function veProyectosPorRLS(){ return currentPerfil?.rolGlobal === 'admin' || esA
 // body.modo-visualizador / modo-cliente (frágil: solo tapa botones cuyo
 // onclick coincide con un patrón — ver PERMISOS.md I-8/I-9).
 function puedeGestionarRubros(){ return ['admin','fiscalizador'].includes(currentPerfil?.rol); }
+// Quién puede CREAR observaciones: la fiscalización (admin y fiscalizador del proyecto). El residente
+// las recibe, las ve y las responde, pero no las crea: no ve «Nueva observación», «Por voz» ni el
+// «Pin» de los planos, y las funciones que abren y guardan el formulario tampoco le dejan.
+// currentPerfil.rol es el rol EFECTIVO en el proyecto abierto. La base (política de inserción de
+// observaciones) todavía admite al residente: esto es el control de la app, no el de la base.
+function puedeCrearObservaciones(){
+  return ['admin','fiscalizador'].includes(currentPerfil?.rol);
+}
 function puedeGestionarProyectos(){ return ['admin','fiscalizador'].includes(currentPerfil?.rol); }
 function puedeEditarProyecto(){ return currentPerfil?.rol === 'admin'; }
 // Observaciones: solo admin/fiscalizador cambian el estado y marcan "resuelta".
@@ -9171,6 +9180,7 @@ function renderFiscalizacionShell(){
       Subir plano
       <input type="file" accept=".pdf,.dwg,.png,.jpg" style="display:none" onchange="subirPlano(this)"/>
     </label>`:`
+    ${puedeCrearObservaciones() ? `
     <button onclick="abrirModalObservacion()" class="btn primary" style="gap:6px">
       <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" width="14" height="14"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
       Nueva observación
@@ -9178,6 +9188,7 @@ function renderFiscalizacionShell(){
     <button onclick="abrirModalDictadoObs()" class="btn" style="gap:6px" title="Dicta la observación y la IA la redacta formalmente">
       🎤 Por voz
     </button>
+    ` : ''}
     <div style="display:flex;gap:6px">
       ${['todas','abierta','en_proceso','resuelta'].map(e=>`
       <button onclick="filtrarObs('${e}')" class="btn ${obsFiltrando===e?'primary':''}" style="padding:5px 12px;font-size:12px">${estadoObsLabel(e)}</button>`).join('')}
@@ -9240,7 +9251,7 @@ async function cargarPlanos(){
       <div style="font-size:13px;font-weight:600;color:#323338;margin-bottom:2px">${iconoTipoPlano(p.tipo)} ${p.nombre}</div>
       <div style="font-size:11px;color:#676879">${new Date(p.created_at).toLocaleDateString('es-EC')}</div>
       <div style="display:flex;gap:6px;margin-top:6px">
-        <button class="btn btn-pin" data-plano-id="${p.id}" style="padding:3px 8px;font-size:11px">📍 Pin</button>
+        ${puedeCrearObservaciones() ? `<button class="btn btn-pin" data-plano-id="${p.id}" style="padding:3px 8px;font-size:11px">📍 Pin</button>` : ''}
         <button class="btn btn-del-plano" data-plano-id="${p.id}" data-url="${p.url}" style="padding:3px 8px;font-size:11px;color:#e2445c">🗑</button>
       </div>
     </div>`).join('');
@@ -9452,6 +9463,7 @@ async function cargarPinsPlano(planoId){
 }
 
 function activarPinModo(planoId){
+  if(!puedeCrearObservaciones()){ toast('Solo fiscalización puede crear observaciones','error'); return; }
   if(!planoActivo||planoActivo.id!==planoId){
     toast('Primero selecciona el plano haciendo click en él','info');
     return;
@@ -9772,6 +9784,7 @@ let _dictadoRec = null;
 let _dictadoActivo = false;
 
 function abrirModalDictadoObs(){
+  if(!puedeCrearObservaciones()){ toast('Solo fiscalización puede crear observaciones','error'); return; }
   if(!currentProyecto){ toast('Selecciona un proyecto','error'); return; }
   document.getElementById('dictadoTexto').value = '';
   document.getElementById('dictadoInterim').textContent = '';
@@ -9887,6 +9900,7 @@ async function procesarDictadoObs(){
 }
 
 function abrirModalObservacion(planoId=null, pinX=null, pinY=null, pinPagina=1){
+  if(!puedeCrearObservaciones()){ toast('Solo fiscalización puede crear observaciones','error'); return; }
   window._obsNuevaPlano = planoId;
   window._obsNuevaPin = {x:pinX, y:pinY, pagina:pinPagina};
   document.getElementById('obsNuevaTitulo').value='';
@@ -10158,6 +10172,7 @@ async function comprimirImagenObs(file){
 }
 
 async function guardarObservacionNueva(){
+  if(!puedeCrearObservaciones()){ toast('Solo fiscalización puede crear observaciones','error'); return; }
   if(bloquearSiCerrado()) return;
   const titulo = document.getElementById('obsNuevaTitulo').value.trim();
   if(!titulo){ toast('El título es obligatorio','error'); return; }
